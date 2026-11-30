@@ -117,6 +117,18 @@ struct TESSvertex {
 	int pqHandle;   /* to allow deletion from priority queue */
 	TESSindex n;			/* to allow identify unique vertices */
 	TESSindex idx;			/* to allow map result to original verts */
+
+	/* Provenance of the two input segments which generated this vertex.
+	* The four entries are the original input vertex indices of the endpoints
+	* of the upper and lower segment in turn, paired with four weights which
+	* interpolate along each segment (weights[0]+weights[1] == 1 and likewise
+	* for the second pair). A client can therefore rebuild a per-branch
+	* attribute such as a texture coordinate independently of the other
+	* branch. Input vertices map onto themselves
+	* (origin = {idx,idx,idx,idx}, weights = {1,0,1,0}); other vertices leave
+	* these as TESS_UNDEF until they are created at an intersection. */
+	TESSindex origin[4];	/* upper org/dst, lower org/dst original indices */
+	TESSreal weights[4];	/* upper pair sums to 1, lower pair sums to 1 */
 };
 
 struct TESSface {
@@ -144,6 +156,18 @@ struct TESShalfEdge {
 	int winding;    /* change in winding number when crossing
 						  from the right face to the left face */
 	int mark; /* Used by the Edge Flip algorithm */
+
+	/* Provenance of the original input segment this half-edge lies on.
+	* Both halves of an input segment record the two original input vertex
+	* indices and their 3D coordinates (recorded by tessAddContour()). When
+	* an edge is split at an intersection the block is copied to the new
+	* sub-edges, so a generated vertex can always be related back to the
+	* original input segment rather than to an intermediate split point.
+	* "hasSeg" is false for synthetic edges (sentinels, temporary/fixable
+	* edges and triangulation diagonals) which do not come from the input. */
+	char hasSeg;                /* 1 if segIdx/segCoords are valid */
+	TESSindex segIdx[2];        /* original input vertex indices of the segment */
+	TESSreal segCoords[2][3];   /* 3D coordinates of those original vertices */
 };
 
 #define Rface   Sym->Lface

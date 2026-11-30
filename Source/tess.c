@@ -655,6 +655,8 @@ TESStesselator* tessNewTess( TESSalloc* alloc )
 
 	tess->vertices = 0;
 	tess->vertexIndices = 0;
+	tess->vertexOrigins = 0;
+	tess->vertexWeights = 0;
 	tess->vertexCount = 0;
 	tess->elements = 0;
 	tess->elementCount = 0;
@@ -680,6 +682,14 @@ void tessDeleteTess( TESStesselator *tess )
 	if (tess->vertexIndices != NULL) {
 		alloc.memfree( alloc.userData, tess->vertexIndices );
 		tess->vertexIndices = 0;
+	}
+	if (tess->vertexOrigins != NULL) {
+		alloc.memfree( alloc.userData, tess->vertexOrigins );
+		tess->vertexOrigins = 0;
+	}
+	if (tess->vertexWeights != NULL) {
+		alloc.memfree( alloc.userData, tess->vertexWeights );
+		tess->vertexWeights = 0;
 	}
 	if (tess->elements != NULL) {
 		alloc.memfree( alloc.userData, tess->elements );
@@ -780,6 +790,22 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 		return;
 	}
 
+	tess->vertexOrigins = (TESSindex*)tess->alloc.memalloc( tess->alloc.userData,
+														    sizeof(TESSindex) * tess->vertexCount * 4 );
+	if (!tess->vertexOrigins)
+	{
+		tess->status = TESS_STATUS_OUT_OF_MEMORY;
+		return;
+	}
+
+	tess->vertexWeights = (TESSreal*)tess->alloc.memalloc( tess->alloc.userData,
+														   sizeof(TESSreal) * tess->vertexCount * 4 );
+	if (!tess->vertexWeights)
+	{
+		tess->status = TESS_STATUS_OUT_OF_MEMORY;
+		return;
+	}
+
 	// Output vertices.
 	for ( v = mesh->vHead.next; v != &mesh->vHead; v = v->next )
 	{
@@ -793,6 +819,12 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 				vert[2] = v->coords[2];
 			// Store vertex index.
 			tess->vertexIndices[v->n] = v->idx;
+			// Store source segments and per-branch interpolation weights.
+			for ( i = 0; i < 4; ++i )
+			{
+				tess->vertexOrigins[v->n*4 + i] = v->origin[i];
+				tess->vertexWeights[v->n*4 + i] = v->weights[i];
+			}
 		}
 	}
 
@@ -842,8 +874,11 @@ void OutputContours( TESStesselator *tess, TESSmesh *mesh, int vertexSize )
 	TESSreal *verts = 0;
 	TESSindex *elements = 0;
 	TESSindex *vertInds = 0;
+	TESSindex *vertOrigins = 0;
+	TESSreal *vertWeights = 0;
 	int startVert = 0;
 	int vertCount = 0;
+	int i;
 
 	tess->vertexCount = 0;
 	tess->elementCount = 0;
@@ -887,9 +922,27 @@ void OutputContours( TESStesselator *tess, TESSmesh *mesh, int vertexSize )
 		return;
 	}
 
+	tess->vertexOrigins = (TESSindex*)tess->alloc.memalloc( tess->alloc.userData,
+														    sizeof(TESSindex) * tess->vertexCount * 4 );
+	if (!tess->vertexOrigins)
+	{
+		tess->status = TESS_STATUS_OUT_OF_MEMORY;
+		return;
+	}
+
+	tess->vertexWeights = (TESSreal*)tess->alloc.memalloc( tess->alloc.userData,
+														   sizeof(TESSreal) * tess->vertexCount * 4 );
+	if (!tess->vertexWeights)
+	{
+		tess->status = TESS_STATUS_OUT_OF_MEMORY;
+		return;
+	}
+
 	verts = tess->vertices;
 	elements = tess->elements;
 	vertInds = tess->vertexIndices;
+	vertOrigins = tess->vertexOrigins;
+	vertWeights = tess->vertexWeights;
 
 	startVert = 0;
 
@@ -906,6 +959,11 @@ void OutputContours( TESStesselator *tess, TESSmesh *mesh, int vertexSize )
 			if ( vertexSize > 2 )
 				*verts++ = edge->Org->coords[2];
 			*vertInds++ = edge->Org->idx;
+			for ( i = 0; i < 4; ++i )
+			{
+				*vertOrigins++ = edge->Org->origin[i];
+				*vertWeights++ = edge->Org->weights[i];
+			}
 			++vertCount;
 			edge = edge->Lnext;
 		}
@@ -929,7 +987,7 @@ void tessAddContour( TESStesselator *tess, int size, const void* vertices,
 {
 	const unsigned char *src = (const unsigned char*)vertices;
 	TESShalfEdge *e;
-	int i;
+	int i, j;
 
 	if ( tess->mesh == NULL )
 	  	tess->mesh = tessMeshNewMesh( &tess->alloc );
@@ -986,6 +1044,33 @@ void tessAddContour( TESStesselator *tess, int size, const void* vertices,
 		/* Store the insertion number so that the vertex can be later recognized. */
 		e->Org->idx = tess->vertexIndexCounter++;
 
+		/* An input vertex is its own source: both branches collapse onto it
+		* with full weight. Generated intersection vertices get a two-branch
+		* mapping instead (see GetIntersectData in sweep.c). */
+		e->Org->origin[0] = e->Org->origin[1] =
+			e->Org->origin[2] = e->Org->origin[3] = e->Org->idx;
+		e->Org->weights[0] = 1;
+		e->Org->weights[1] = 0;
+		e->Org->weights[2] = 1;
+		e->Org->weights[3] = 0;
+
+		/* Tag the input segment that ends at the new vertex. On the first
+		* iteration there is no segment yet; afterwards e->Lprev is the edge
+		* from the previous vertex to this one. The origin of e->Lprev has
+		* already been given its final coordinates, so both endpoints of the
+		* segment are known here. The segment's provenance is copied to both
+		* halves so it survives later splits at intersections. */
+		if ( i > 0 && e->Lprev != e ) {
+			TESShalfEdge *seg = e->Lprev;
+			seg->hasSeg = seg->Sym->hasSeg = 1;
+			seg->segIdx[0] = seg->Sym->segIdx[1] = seg->Org->idx;
+			seg->segIdx[1] = seg->Sym->segIdx[0] = seg->Dst->idx;
+			for ( j = 0; j < 3; ++j ) {
+				seg->segCoords[0][j] = seg->Sym->segCoords[1][j] = seg->Org->coords[j];
+				seg->segCoords[1][j] = seg->Sym->segCoords[0][j] = seg->Dst->coords[j];
+			}
+		}
+
 		/* The winding of an edge says how the winding number changes as we
 		* cross from the edge''s right face to its left face.  We add the
 		* vertices in such an order that a CCW contour will add +1 to
@@ -993,6 +1078,19 @@ void tessAddContour( TESStesselator *tess, int size, const void* vertices,
 		*/
         e->winding = tess->reverseContours ? -1 : 1;
         e->Sym->winding = tess->reverseContours ? 1 : -1;
+	}
+
+	/* Tag the closing segment from the last vertex back to the first one.
+	* Once the loop above finishes, the last edge e goes from the last input
+	* vertex to the first one, so it already carries both endpoints. */
+	if ( e != NULL && numVertices > 1 ) {
+		e->hasSeg = e->Sym->hasSeg = 1;
+		e->segIdx[0] = e->Sym->segIdx[1] = e->Org->idx;
+		e->segIdx[1] = e->Sym->segIdx[0] = e->Dst->idx;
+		for ( j = 0; j < 3; ++j ) {
+			e->segCoords[0][j] = e->Sym->segCoords[1][j] = e->Org->coords[j];
+			e->segCoords[1][j] = e->Sym->segCoords[0][j] = e->Dst->coords[j];
+		}
 	}
 }
 
@@ -1027,6 +1125,14 @@ int tessTesselate( TESStesselator *tess, int windingRule, int elementType,
 	if (tess->vertexIndices != NULL) {
 		tess->alloc.memfree( tess->alloc.userData, tess->vertexIndices );
 		tess->vertexIndices = 0;
+	}
+	if (tess->vertexOrigins != NULL) {
+		tess->alloc.memfree( tess->alloc.userData, tess->vertexOrigins );
+		tess->vertexOrigins = 0;
+	}
+	if (tess->vertexWeights != NULL) {
+		tess->alloc.memfree( tess->alloc.userData, tess->vertexWeights );
+		tess->vertexWeights = 0;
 	}
 
 	tess->vertexIndexCounter = 0;
@@ -1114,6 +1220,16 @@ const TESSreal* tessGetVertices( TESStesselator *tess )
 const TESSindex* tessGetVertexIndices( TESStesselator *tess )
 {
 	return tess->vertexIndices;
+}
+
+const TESSindex* tessGetVertexOrigins( TESStesselator *tess )
+{
+	return tess->vertexOrigins;
+}
+
+const TESSreal* tessGetVertexWeights( TESStesselator *tess )
+{
+	return tess->vertexWeights;
 }
 
 int tessGetElementCount( TESStesselator *tess )

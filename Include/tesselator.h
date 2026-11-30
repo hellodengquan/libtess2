@@ -238,6 +238,28 @@ const TESSreal* tessGetVertices( TESStesselator *tess );
 // New vertices generated at the intersections of segments are assigned value TESS_UNDEF.
 const TESSindex* tessGetVertexIndices( TESStesselator *tess );
 
+// tessGetVertexOrigins() - Returns pointer to the first vertex origin entry.
+// For every output vertex this returns the original input vertex indices which
+// identify the two input segments that generated it. The array holds four
+// TESSindex values per vertex (stride 4): [upperOrg, upperDst, lowerOrg, lowerDst].
+// For a vertex created at the intersection of two input segments these are the
+// original indices of the endpoints of the two crossing segments; together with
+// tessGetVertexWeights() they let an attribute such as a texture coordinate be
+// rebuilt independently along each branch. A vertex that came directly from an
+// input contour maps onto itself: all four entries equal its own original index
+// (i.e. the value from tessGetVertexIndices()). The array is only valid after a
+// successful tessTesselate() call which produced polygons or boundary contours.
+const TESSindex* tessGetVertexOrigins( TESStesselator *tess );
+
+// tessGetVertexWeights() - Returns pointer to the first vertex weight entry.
+// For every output vertex this returns four interpolation weights (stride 4)
+// matching the four entries of tessGetVertexOrigins(): [w0, 1-w0, w2, 1-w2].
+// Each pair sums to one and gives the position of the output vertex along the
+// corresponding input segment, so an attribute A can be reconstructed for that
+// branch as A = w*corner0 + (1-w)*corner1. A vertex that came directly from an
+// input contour has weights {1, 0, 1, 0} (it lies exactly on its source vertex).
+const TESSreal* tessGetVertexWeights( TESStesselator *tess );
+
 // tessGetElementCount() - Returns number of elements in the the tesselated output.
 int tessGetElementCount( TESStesselator *tess );
 

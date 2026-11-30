@@ -81,6 +81,7 @@ static TESShalfEdge *MakeEdge( TESSmesh* mesh, TESShalfEdge *eNext )
 	e->winding = 0;
 	e->activeRegion = NULL;
 	e->mark = 0;
+	e->hasSeg = 0;
 
 	eSym->Sym = e;
 	eSym->Onext = eSym;
@@ -90,6 +91,7 @@ static TESShalfEdge *MakeEdge( TESSmesh* mesh, TESShalfEdge *eNext )
 	eSym->winding = 0;
 	eSym->activeRegion = NULL;
 	eSym->mark = 0;
+	eSym->hasSeg = 0;
 
 	return e;
 }
@@ -117,12 +119,13 @@ static void Splice( TESShalfEdge *a, TESShalfEdge *b )
 * the new vertex *before* vNext so that algorithms which walk the vertex
 * list will not see the newly created vertices.
 */
-static void MakeVertex( TESSvertex *newVertex, 
+static void MakeVertex( TESSvertex *newVertex,
 					   TESShalfEdge *eOrig, TESSvertex *vNext )
 {
 	TESShalfEdge *e;
 	TESSvertex *vPrev;
 	TESSvertex *vNew = newVertex;
+	int i;
 
 	assert(vNew != NULL);
 
@@ -135,6 +138,14 @@ static void MakeVertex( TESSvertex *newVertex,
 
 	vNew->anEdge = eOrig;
 	/* leave coords, s, t undefined */
+	/* Vertices only gain a mapping back to the input once tessAddContour()
+	* copies a contour point into them, or GetIntersectData() records the
+	* two segments which created an intersection vertex. */
+	vNew->idx = TESS_UNDEF;
+	for( i = 0; i < 4; ++i ) {
+		vNew->origin[i] = TESS_UNDEF;
+		vNew->weights[i] = 0;
+	}
 
 	/* fix other edges on this vertex loop */
 	e = eOrig;
@@ -470,6 +481,24 @@ TESShalfEdge *tessMeshSplitEdge( TESSmesh *mesh, TESShalfEdge *eOrg )
 	eNew->winding = eOrg->winding;	/* copy old winding information */
 	eNew->Sym->winding = eOrg->Sym->winding;
 
+	/* Both halves of the split edge still lie on the same original input
+	* segment, so copy the provenance to the new sub-edges. */
+	eNew->hasSeg = eOrg->hasSeg;
+	eNew->Sym->hasSeg = eOrg->Sym->hasSeg;
+	if( eOrg->hasSeg ) {
+		int k;
+		for( k = 0; k < 2; ++k ) {
+			eNew->segIdx[k] = eOrg->segIdx[k];
+			eNew->Sym->segIdx[k] = eOrg->Sym->segIdx[k];
+		}
+		for( k = 0; k < 3; ++k ) {
+			eNew->segCoords[0][k] = eOrg->segCoords[0][k];
+			eNew->segCoords[1][k] = eOrg->segCoords[1][k];
+			eNew->Sym->segCoords[0][k] = eOrg->Sym->segCoords[0][k];
+			eNew->Sym->segCoords[1][k] = eOrg->Sym->segCoords[1][k];
+		}
+	}
+
 	return eNew;
 }
 
@@ -631,6 +660,7 @@ TESSmesh *tessMeshNewMesh( TESSalloc* alloc )
 	e->Lface = NULL;
 	e->winding = 0;
 	e->activeRegion = NULL;
+	e->hasSeg = 0;
 
 	eSym->next = eSym;
 	eSym->Sym = e;
@@ -640,6 +670,7 @@ TESSmesh *tessMeshNewMesh( TESSalloc* alloc )
 	eSym->Lface = NULL;
 	eSym->winding = 0;
 	eSym->activeRegion = NULL;
+	eSym->hasSeg = 0;
 
 	return mesh;
 }
@@ -826,6 +857,11 @@ void tessMeshFlipEdge( TESSmesh *mesh, TESShalfEdge *edge )
 	assert(bOrg->anEdge->Org == bOrg);
 
 	assert(a0->Oprev->Onext->Org == a0->Org);
+
+	/* The flipped edge is a new diagonal which does not lie on any original
+	* input segment, so its provenance no longer applies. */
+	a0->hasSeg = 0;
+	b0->hasSeg = 0;
 }
 
 #ifdef DELETE_BY_ZAPPING

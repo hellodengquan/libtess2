@@ -428,10 +428,60 @@ static void VertexWeights( TESSvertex *isect, TESSvertex *org, TESSvertex *dst,
 	isect->coords[2] += weights[0]*org->coords[2] + weights[1]*dst->coords[2];
 }
 
+static TESSreal SegmentParam( TESStesselator *tess,
+							  const TESSreal *coords0, const TESSreal *coords1,
+							  TESSreal ps, TESSreal pt )
+/*
+* Parameter w in [0,1] such that w*coords0 + (1-w)*coords1 reproduces the
+* sweep-plane point (ps,pt). coords0/coords1 are the 3D coordinates of the
+* original input endpoints of a segment, so this gives the weight relative to
+* the original segment rather than to whatever intermediate sub-edge the
+* intersection happens to be processed on. The parameter is evaluated on the
+* dominant sweep axis for stability.
+*/
+{
+	TESSreal s0 = coords0[0]*tess->sUnit[0] + coords0[1]*tess->sUnit[1] + coords0[2]*tess->sUnit[2];
+	TESSreal t0 = coords0[0]*tess->tUnit[0] + coords0[1]*tess->tUnit[1] + coords0[2]*tess->tUnit[2];
+	TESSreal s1 = coords1[0]*tess->sUnit[0] + coords1[1]*tess->sUnit[1] + coords1[2]*tess->sUnit[2];
+	TESSreal t1 = coords1[0]*tess->tUnit[0] + coords1[1]*tess->tUnit[1] + coords1[2]*tess->tUnit[2];
+	TESSreal ds = s0 - s1;
+	TESSreal dt = t0 - t1;
+	TESSreal w;
+
+	if( (ds < 0 ? -ds : ds) >= (dt < 0 ? -dt : dt) ) {
+		w = ds != 0 ? (ps - s1) / ds : (TESSreal)0.5;
+	} else {
+		w = dt != 0 ? (pt - t1) / dt : (TESSreal)0.5;
+	}
+	if( w < 0 ) w = 0;
+	else if( w > 1 ) w = 1;
+	return w;
+}
+
+/* Fill one source branch (pair of entries) of an intersection vertex. If the
+* edge carries original input segment provenance, use it; otherwise fall back
+* to the current org/dst indices (which may be TESS_UNDEF). */
+static void SetIntersectBranch( TESStesselator *tess, TESSvertex *isect, int base,
+								TESShalfEdge *e, TESSvertex *org, TESSvertex *dst,
+								TESSreal ps, TESSreal pt )
+{
+	if( e->hasSeg ) {
+		isect->origin[base] = e->segIdx[0];
+		isect->origin[base+1] = e->segIdx[1];
+		isect->weights[base] = SegmentParam( tess, e->segCoords[0], e->segCoords[1], ps, pt );
+		isect->weights[base+1] = (TESSreal)1 - isect->weights[base];
+	} else {
+		isect->origin[base] = org->idx;
+		isect->origin[base+1] = dst->idx;
+		isect->weights[base] = SegmentParam( tess, org->coords, dst->coords, ps, pt );
+		isect->weights[base+1] = (TESSreal)1 - isect->weights[base];
+	}
+}
 
 static void GetIntersectData( TESStesselator *tess, TESSvertex *isect,
 							 TESSvertex *orgUp, TESSvertex *dstUp,
-							 TESSvertex *orgLo, TESSvertex *dstLo )
+							 TESSvertex *orgLo, TESSvertex *dstLo,
+							 TESShalfEdge *eUp, TESShalfEdge *eLo )
  /*
  * We've computed a new intersection point, now we need a "data" pointer
  * from the user so that we can refer to this new vertex in the
@@ -445,6 +495,16 @@ static void GetIntersectData( TESStesselator *tess, TESSvertex *isect,
 	isect->idx = TESS_UNDEF;
 	VertexWeights( isect, orgUp, dstUp, &weights[0] );
 	VertexWeights( isect, orgLo, dstLo, &weights[2] );
+
+	/* Record the two input segments (the upper edge's segment, then the lower
+	* edge's segment) and the per-branch interpolation weights, so a client
+	* can rebuild an attribute such as a texture coordinate along each branch
+	* independently while keeping the original vertex indices. The weights
+	* are computed against the original endpoints stored on the edges, which
+	* survives edge splits; using the live org/dst would be wrong when one of
+	* them is itself a previously generated intersection vertex. */
+	SetIntersectBranch( tess, isect, 0, eUp, orgUp, dstUp, isect->s, isect->t );
+	SetIntersectBranch( tess, isect, 2, eLo, orgLo, dstLo, isect->s, isect->t );
 }
 
 static int CheckForRightSplice( TESStesselator *tess, ActiveRegion *regUp )
@@ -714,7 +774,7 @@ static int CheckForIntersect( TESStesselator *tess, ActiveRegion *regUp )
 		tess->pq = NULL;
 		longjmp(tess->env,1);
 	}
-	GetIntersectData( tess, eUp->Org, orgUp, dstUp, orgLo, dstLo );
+	GetIntersectData( tess, eUp->Org, orgUp, dstUp, orgLo, dstLo, eUp, eLo );
 	RegionAbove(regUp)->dirty = regUp->dirty = regLo->dirty = TRUE;
 	return FALSE;
 }

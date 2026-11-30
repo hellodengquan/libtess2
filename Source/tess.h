@@ -75,6 +75,11 @@ struct TESStesselator {
 
 	TESSreal *vertices;
 	TESSindex *vertexIndices;
+	/* Per output vertex: four original input vertex indices describing the
+	* two input segments which generated it, and the four matching
+	* interpolation weights (see tessGetVertexOrigins / tessGetVertexWeights). */
+	TESSindex *vertexOrigins;
+	TESSreal *vertexWeights;
 	int vertexCount;
 	TESSindex *elements;
 	int elementCount;
