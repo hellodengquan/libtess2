@@ -79,6 +79,11 @@ struct TESStesselator {
 	TESSindex *elements;
 	int elementCount;
 
+	/* Containment hierarchy of the TESS_BOUNDARY_CONTOURS output. */
+	TESScontour *contours;
+	int contourCount;
+	int contourComponentCount;
+
 	TESSalloc alloc;
 
 	jmp_buf env;			/* place to jump to when memAllocs fail */

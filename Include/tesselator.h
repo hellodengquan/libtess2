@@ -106,6 +106,20 @@ enum TessWindingRule
 //         }
 //         glEnd();
 //     }
+//
+//   The contours are the loops of the filled region boundary. A filled
+//   component is bounded by one outer contour plus any number of hole
+//   contours. A hole may contain further filled components (islands), which
+//   may contain holes again, and so on. The nesting of those loops is
+//   available through tessGetContours() and friends, see the description of
+//   TESScontour below.
+//
+//   The vertex order of each contour follows the face loops of the sweep
+//   result. It is counter-clockwise around the filled material in the
+//   tessellator's projected (s,t) plane; because the projection can flip
+//   handedness when a normal is supplied, do not assume a winding direction
+//   in the caller's coordinate system. Use TESScontour::isHole to tell holes
+//   from outer rings instead.
 
 enum TessElementType
 {
@@ -133,6 +147,57 @@ typedef float TESSreal;
 typedef int TESSindex;
 typedef struct TESStesselator TESStesselator;
 typedef struct TESSalloc TESSalloc;
+
+// TESScontour describes one loop of the TESS_BOUNDARY_CONTOURS output and its
+// place in the nesting (containment) hierarchy of the filled region.
+//
+// Every filled component is bounded by exactly one outer contour plus zero or
+// more hole contours. Holes may enclose further filled components (islands),
+// whose holes may enclose further islands, etc. The hierarchy is a forest:
+// a contour's parent is the contour which immediately encloses it, or
+// TESS_UNDEF for an outermost contour.
+//
+// The nesting is derived from the geometry of the sweep output, so it is
+// correct even when contours touch or share edges (a hole tangent to its
+// outer ring, an island touching its hole, two holes touching at a vertex,
+// ...). It also does not depend on the order in which the input contours were
+// added, so reordering input rings does not change the parent/child links.
+//
+// Fields:
+//   base, count       Same values as the matching element from
+//                     tessGetElements(): contour vertices are
+//                     tessGetVertices()[base .. base+count).
+//   parent            Index (into tessGetContours()) of the enclosing contour,
+//                     or TESS_UNDEF if the contour is an outermost ring.
+//   firstChild        Index of the first contour directly enclosed by this
+//                     one, or TESS_UNDEF if there is none. Siblings are
+//                     linked through nextSibling.
+//   nextSibling       Next contour enclosed by the same parent, or TESS_UNDEF.
+//   component         Index of the filled component this contour belongs to.
+//                     Contours share a component index when they bound the
+//                     same filled area: an outer ring and its holes have the
+//                     same component index, while an island inside a hole has
+//                     a different one. Components are numbered 0..N-1.
+//   isHole            Non-zero if this contour bounds a hole inside its parent
+//                     component, zero if it is an outer ring of a filled
+//                     component. This is derived from the loop orientation in
+//                     the tessellator's projected (s,t) plane, which is
+//                     independent of how the input contours were wound or in
+//                     which order they were added. It equals (depth & 1) for
+//                     the usual case, but is stored explicitly so it stays
+//                     correct for touching/degenerate loops.
+//   depth             Number of enclosing contours; 0 for an outermost ring.
+typedef struct TESScontour
+{
+	TESSindex base;
+	TESSindex count;
+	TESSindex parent;
+	TESSindex firstChild;
+	TESSindex nextSibling;
+	TESSindex component;
+	TESSindex isHole;
+	TESSindex depth;
+} TESScontour;
 
 #define TESS_UNDEF (~(TESSindex)0)
 
@@ -243,6 +308,29 @@ int tessGetElementCount( TESStesselator *tess );
 
 // tessGetElements() - Returns pointer to the first element.
 const TESSindex* tessGetElements( TESStesselator *tess );
+
+// tessGetContourCount() - Returns number of contours described by
+// tessGetContours(). This is only available for TESS_BOUNDARY_CONTOURS
+// output and equals tessGetElementCount() in that case. For other element
+// types, or before a successful tessTesselate() call, it returns 0.
+int tessGetContourCount( TESStesselator *tess );
+
+// tessGetContours() - Returns pointer to the array of TESScontour records,
+// one per contour emited by TESS_BOUNDARY_CONTOURS, in the same order as
+// the elements returned by tessGetElements().
+// The records describe the containment hierarchy of the contours: which
+// ring encloses which, the depth of every ring, and which contours together
+// bound one filled component (an outer ring with its holes). The parent
+// links are TESS_UNDEF for outermost rings; firstChild/nextSibling form the
+// tree of enclosed contours. See TESScontour for details.
+// Returns NULL if the output was not generated as TESS_BOUNDARY_CONTOURS.
+const TESScontour* tessGetContours( TESStesselator *tess );
+
+// tessGetContourComponentCount() - Returns the number of distinct filled
+// components described by tessGetContours(). A component is one connected
+// filled area: an outer contour plus its holes. Islands inside holes are
+// separate components. Returns 0 when tessGetContours() is not available.
+int tessGetContourComponentCount( TESStesselator *tess );
 
 typedef enum TESSstatus {
   TESS_STATUS_OK,

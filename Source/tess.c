@@ -658,6 +658,9 @@ TESStesselator* tessNewTess( TESSalloc* alloc )
 	tess->vertexCount = 0;
 	tess->elements = 0;
 	tess->elementCount = 0;
+	tess->contours = 0;
+	tess->contourCount = 0;
+	tess->contourComponentCount = 0;
 
 	return tess;
 }
@@ -684,6 +687,10 @@ void tessDeleteTess( TESStesselator *tess )
 	if (tess->elements != NULL) {
 		alloc.memfree( alloc.userData, tess->elements );
 		tess->elements = 0;
+	}
+	if (tess->contours != NULL) {
+		alloc.memfree( alloc.userData, tess->contours );
+		tess->contours = 0;
 	}
 
 	alloc.memfree( alloc.userData, tess );
@@ -834,6 +841,254 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 	}
 }
 
+/* ---------------------------------------------------------------------------
+* Containment hierarchy for TESS_BOUNDARY_CONTOURS output.
+*
+* Each output contour is one loop of the boundary of the filled region. The
+* loops never cross, but they may touch (share a vertex) or be reordered in
+* the input; we therefore derive the nesting from the output geometry only.
+*
+* A loop's enclosed area tells us which side is filled: because the mesh face
+* loops are always counter-clockwise around their left face in the (s,t)
+* projection, a counter-clockwise loop bounds filled material on the inside
+* (an outer ring), while a clockwise loop bounds unfilled material on the
+* inside (a hole). This holds for both automatic and caller supplied normals.
+*
+* The enclosure forest is built by processing loops from largest signed area
+* to smallest and attaching each loop to the smallest already-processed loop
+* that strictly contains it. The containment test uses a point of the child
+* loop which does not lie on the parent boundary, so touching loops (a hole
+* tangent to its outer ring, an island touching its hole) are classified
+* without relying on the input contour order.
+* ------------------------------------------------------------------------- */
+
+typedef struct ContourBuildInfo
+{
+	TESShalfEdge *edge;		/* first half-edge of the loop */
+	double area2;			/* twice the signed area in the s,t plane */
+	double minS, maxS;
+	double minT, maxT;
+} ContourBuildInfo;
+
+static double ContourSignedArea2( TESShalfEdge *start )
+{
+	TESShalfEdge *e = start;
+	double area = 0;
+	do
+	{
+		area += (double)e->Org->s * (double)e->Dst->t
+			  - (double)e->Dst->s * (double)e->Org->t;
+		e = e->Lnext;
+	}
+	while ( e != start );
+	return area;
+}
+
+static void ContourBounds( TESShalfEdge *start, ContourBuildInfo *info )
+{
+	TESShalfEdge *e = start;
+	double minS = start->Org->s, maxS = minS;
+	double minT = start->Org->t, maxT = minT;
+	do
+	{
+		double s = e->Org->s, t = e->Org->t;
+		if ( s < minS ) minS = s;
+		if ( s > maxS ) maxS = s;
+		if ( t < minT ) minT = t;
+		if ( t > maxT ) maxT = t;
+		e = e->Lnext;
+	}
+	while ( e != start );
+	info->minS = minS; info->maxS = maxS;
+	info->minT = minT; info->maxT = maxT;
+}
+
+/* Returns 1 if (px,py) is strictly inside the loop, 0 if strictly outside,
+* and -1 if it lies on the loop boundary. Uses an even-odd crossing count in
+* double precision; the half-open comparison (ay > py) avoids counting a
+* vertex twice. */
+static int PointInContour( TESShalfEdge *start, double px, double py )
+{
+	TESShalfEdge *e = start;
+	int inside = 0;
+	do
+	{
+		double ax = e->Org->s, ay = e->Org->t;
+		double bx = e->Dst->s, by = e->Dst->t;
+
+		/* On-segment test: collinear and within the edge's bounding box. */
+		{
+			double cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+			if ( cross == 0.0 &&
+				 px >= (ax < bx ? ax : bx) && px <= (ax > bx ? ax : bx) &&
+				 py >= (ay < by ? ay : by) && py <= (ay > by ? ay : by) )
+				return -1;
+		}
+
+		if ( (ay > py) != (by > py) )
+		{
+			double xint = ax + (py - ay) * (bx - ax) / (by - ay);
+			if ( px < xint )
+				inside = !inside;
+		}
+		e = e->Lnext;
+	}
+	while ( e != start );
+	return inside;
+}
+
+/* Decide whether the child loop is enclosed by the parent loop. Points of the
+* child which lie on the parent boundary are skipped; any other point of an
+* enclosed loop is strictly inside, and of a disjoint loop strictly outside. */
+static int ContourInsideContour( const ContourBuildInfo *child,
+								 const ContourBuildInfo *parent )
+{
+	TESShalfEdge *e;
+	int result;
+
+	if ( child->minS < parent->minS || child->maxS > parent->maxS ||
+		 child->minT < parent->minT || child->maxT > parent->maxT )
+		return 0;
+
+	/* Try the child's vertices first.
+	*/
+	e = child->edge;
+	do
+	{
+		result = PointInContour( parent->edge, e->Org->s, e->Org->t );
+		if ( result >= 0 )
+			return result;
+		e = e->Lnext;
+	}
+	while ( e != child->edge );
+
+	/* All vertices are on the parent boundary; try edge midpoints. */
+	e = child->edge;
+	do
+	{
+		double px = ((double)e->Org->s + (double)e->Dst->s) * 0.5;
+		double py = ((double)e->Org->t + (double)e->Dst->t) * 0.5;
+		result = PointInContour( parent->edge, px, py );
+		if ( result >= 0 )
+			return result;
+		e = e->Lnext;
+	}
+	while ( e != child->edge );
+
+	/* Fully coincident or degenerate: do not treat as enclosed. */
+	return 0;
+}
+
+static double ContourAbsArea( const ContourBuildInfo *info )
+{
+	return info->area2 < 0 ? -info->area2 : info->area2;
+}
+
+static void BuildContourHierarchy( TESStesselator *tess, ContourBuildInfo *info, int count )
+{
+	TESScontour *contours = tess->contours;
+	int i, pass, comp;
+
+	if ( count <= 0 )
+	{
+		tess->contourComponentCount = 0;
+		return;
+	}
+
+	for ( i = 0; i < count; ++i )
+	{
+		contours[i].parent = TESS_UNDEF;
+		contours[i].firstChild = TESS_UNDEF;
+		contours[i].nextSibling = TESS_UNDEF;
+		contours[i].component = TESS_UNDEF;
+		contours[i].isHole = info[i].area2 < 0 ? 1 : 0;
+		contours[i].depth = -1;		/* -1 marks "not processed yet" */
+	}
+
+	/* Attach each loop to its smallest enclosing loop. Processing in
+	* decreasing area guarantees every candidate parent is already placed and
+	* that a loop can never become the parent of a larger one. */
+	for ( pass = 0; pass < count; ++pass )
+	{
+		int cur = -1;
+		double curArea = 0;
+		int parent = TESS_UNDEF;
+
+		for ( i = 0; i < count; ++i )
+		{
+			double a;
+			if ( contours[i].depth != -1 )
+				continue;
+			a = ContourAbsArea( &info[i] );
+			if ( cur == -1 || a > curArea )
+			{
+				cur = i;
+				curArea = a;
+			}
+		}
+
+		/* Find the smallest already-placed loop that encloses this one. */
+		for ( i = 0; i < count; ++i )
+		{
+			if ( contours[i].depth == -1 || i == cur )
+				continue;
+			if ( ContourAbsArea( &info[i] ) <= curArea )
+				continue;	/* not a proper enclosure candidate */
+			if ( !ContourInsideContour( &info[cur], &info[i] ) )
+				continue;
+			if ( parent == TESS_UNDEF ||
+				 ContourAbsArea( &info[i] ) < ContourAbsArea( &info[parent] ) )
+				parent = i;
+		}
+
+		contours[cur].parent = parent;
+		contours[cur].depth = ( parent == TESS_UNDEF ) ? 0 : contours[parent].depth + 1;
+
+		/* Append to the parent's child list (keeping output order). */
+		if ( parent == TESS_UNDEF )
+		{
+			/* Root: nothing to link. */
+		}
+		else if ( contours[parent].firstChild == TESS_UNDEF )
+		{
+			contours[parent].firstChild = cur;
+		}
+		else
+		{
+			int sib = contours[parent].firstChild;
+			while ( contours[sib].nextSibling != TESS_UNDEF )
+				sib = contours[sib].nextSibling;
+			contours[sib].nextSibling = cur;
+		}
+	}
+
+	/* Assign filled components. Every counter-clockwise (outer) ring starts a
+	* new component; a clockwise (hole) ring belongs to the nearest enclosing
+	* outer ring's component, i.e. the filled area it is a hole of. This keeps
+	* an island inside a hole in its own component. */
+	comp = 0;
+	for ( i = 0; i < count; ++i )
+	{
+		if ( !contours[i].isHole )
+			contours[i].component = comp++;
+	}
+	for ( i = 0; i < count; ++i )
+	{
+		int p;
+		if ( !contours[i].isHole )
+			continue;
+		p = contours[i].parent;
+		while ( p != TESS_UNDEF && contours[p].isHole )
+			p = contours[p].parent;
+		if ( p != TESS_UNDEF )
+			contours[i].component = contours[p].component;
+		else
+			contours[i].component = comp++;	/* stray hole: its own group */
+	}
+
+	tess->contourComponentCount = comp;
+}
+
 void OutputContours( TESStesselator *tess, TESSmesh *mesh, int vertexSize )
 {
 	TESSface *f = 0;
@@ -844,9 +1099,13 @@ void OutputContours( TESStesselator *tess, TESSmesh *mesh, int vertexSize )
 	TESSindex *vertInds = 0;
 	int startVert = 0;
 	int vertCount = 0;
+	int contourIndex = 0;
+	ContourBuildInfo *info = 0;
 
 	tess->vertexCount = 0;
 	tess->elementCount = 0;
+	tess->contourCount = 0;
+	tess->contourComponentCount = 0;
 
 	for ( f = mesh->fHead.next; f != &mesh->fHead; f = f->next )
 	{
@@ -887,6 +1146,26 @@ void OutputContours( TESStesselator *tess, TESSmesh *mesh, int vertexSize )
 		return;
 	}
 
+	/* Allocate the contour records and the scratch data used to derive the
+	* containment hierarchy. Both are indexed by output contour. */
+	if ( tess->elementCount > 0 )
+	{
+		tess->contours = (TESScontour*)tess->alloc.memalloc( tess->alloc.userData,
+															sizeof(TESScontour) * tess->elementCount );
+		if (!tess->contours)
+		{
+			tess->status = TESS_STATUS_OUT_OF_MEMORY;
+			return;
+		}
+		info = (ContourBuildInfo*)tess->alloc.memalloc( tess->alloc.userData,
+														sizeof(ContourBuildInfo) * tess->elementCount );
+		if (!info)
+		{
+			tess->status = TESS_STATUS_OUT_OF_MEMORY;
+			return;
+		}
+	}
+
 	verts = tess->vertices;
 	elements = tess->elements;
 	vertInds = tess->vertexIndices;
@@ -915,8 +1194,22 @@ void OutputContours( TESStesselator *tess, TESSmesh *mesh, int vertexSize )
 		elements[1] = vertCount;
 		elements += 2;
 
+		tess->contours[contourIndex].base = startVert;
+		tess->contours[contourIndex].count = vertCount;
+		info[contourIndex].edge = start;
+		info[contourIndex].area2 = ContourSignedArea2( start );
+		ContourBounds( start, &info[contourIndex] );
+
 		startVert += vertCount;
+		contourIndex++;
 	}
+
+	BuildContourHierarchy( tess, info, (int)tess->elementCount );
+
+	if ( info != 0 )
+		tess->alloc.memfree( tess->alloc.userData, info );
+
+	tess->contourCount = tess->elementCount;
 }
 
 int IsValidCoord(TESSreal coord) {
@@ -1028,6 +1321,12 @@ int tessTesselate( TESStesselator *tess, int windingRule, int elementType,
 		tess->alloc.memfree( tess->alloc.userData, tess->vertexIndices );
 		tess->vertexIndices = 0;
 	}
+	if (tess->contours != NULL) {
+		tess->alloc.memfree( tess->alloc.userData, tess->contours );
+		tess->contours = 0;
+	}
+	tess->contourCount = 0;
+	tess->contourComponentCount = 0;
 
 	tess->vertexIndexCounter = 0;
 
@@ -1124,6 +1423,21 @@ int tessGetElementCount( TESStesselator *tess )
 const int* tessGetElements( TESStesselator *tess )
 {
 	return tess->elements;
+}
+
+int tessGetContourCount( TESStesselator *tess )
+{
+	return tess->contourCount;
+}
+
+const TESScontour* tessGetContours( TESStesselator *tess )
+{
+	return tess->contours;
+}
+
+int tessGetContourComponentCount( TESStesselator *tess )
+{
+	return tess->contourComponentCount;
 }
 
 TESSstatus tessGetStatus( TESStesselator *tess )
