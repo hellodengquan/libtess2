@@ -82,6 +82,46 @@ The advantage of projecting perpendicular to the polygon normal is
 that computed intersection points will be as close as possible to
 their ideal locations.  To get this behavior, define TRUE_PROJECT.
 
+Reproducible projection direction
+---------------------------------
+
+The default projection above is derived from the longest coordinate
+axis of the normal, which makes it cheap but not intrinsic to the
+geometry: it snaps to a coordinate axis and can compress the data
+unevenly.  Two opt-in controls make the projection direction exact and
+repeatable:
+
+  - TESS_DETERMINISTIC_PROJECTION derives the sweep basis from the
+    normal itself, choosing the coordinate axis least parallel to the
+    normal as the initial s direction and then orthogonalizing.  The
+    basis is a pure function of the normal, so identical input yields
+    identical projected coordinates and output winding on every run.
+
+  - tessSetProjectionBasis() lets the caller supply explicit s and t
+    axes.  They are projected onto the plane perpendicular to the
+    normal and re-orthogonalized, pinning the projection to the
+    caller's frame.  tessGetProjectionBasis() reports the basis that
+    was actually used.
+
+Neither control moves the output vertices; they only choose which
+in-plane frame the sweep runs in, so results stay reproducible
+regardless of how contours are ordered or traced.
+
+Orienting the 3D output
+-----------------------
+
+When the caller passes a normal to tessTesselate(), the emitted
+polygons must face along that normal.  The winding of the output
+follows the orientation of the projected face loops, which in turn
+follows the chosen sweep basis and the winding-rule classification;
+if the caller normal is tilted away from the fitted plane, the
+axis-aligned projection can emit faces whose 3D normal points the
+opposite way.  To keep the contract independent of contour ordering,
+each output polygon is checked in 3D (sum of its edge cross products
+dotted with the caller normal) and reversed if it would face away.
+Boundary contours are oriented the same way, loop by loop, so a
+caller can extrude along the normal without re-winding.
+
 
 The Line Sweep
 --------------

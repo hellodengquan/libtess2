@@ -47,7 +47,6 @@
 
 #define Dot(u,v)	(u[0]*v[0] + u[1]*v[1] + u[2]*v[2])
 
-#if defined(FOR_TRITE_TEST_PROGRAM) || defined(TRUE_PROJECT)
 static void Normalize( TESSreal v[3] )
 {
 	TESSreal len = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
@@ -58,7 +57,6 @@ static void Normalize( TESSreal v[3] )
 	v[1] /= len;
 	v[2] /= len;
 }
-#endif
 
 #define ABS(x)	((x) < 0 ? -(x) : (x))
 
@@ -210,6 +208,84 @@ extern int RandomSweep;
 #endif
 #endif
 
+/* Normalize v in place. Returns 1 on success, 0 if v is (numerically) zero. */
+static int NormalizeSafe( TESSreal v[3] )
+{
+	TESSreal len2 = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
+	TESSreal len;
+	if( !(len2 > 0) ) return 0;
+	len = sqrtf( len2 );
+	v[0] /= len;
+	v[1] /= len;
+	v[2] /= len;
+	return 1;
+}
+
+/* Build a right-handed sweep basis (sUnit, tUnit, normal) whose orientation is
+* independent of the contour order. The projection axes are pinned to the
+* polygon normal, so the projected coordinates are reproducible for identical
+* input and the output triangle winding follows the normal.
+*
+* sUnit is the in-plane axis closest to sDir. When sDir is zero, it falls back
+* to the coordinate axis least parallel to the normal. tUnit is the in-plane
+* axis closest to tDir, or (norm x sUnit) when tDir is zero. Both are projected
+* onto the plane perpendicular to norm and normalized, and sDir/tDir that are
+* degenerate (zero or parallel to norm) fall back to the automatic choice.
+*/
+static void SetProjectionBasis( TESSreal norm[3], const TESSreal sDir[3],
+							    const TESSreal tDir[3], TESSreal sUnit[3],
+							    TESSreal tUnit[3] )
+{
+	TESSreal w;
+	int axis;
+
+	Normalize( norm );
+
+	/* s axis: caller supplied direction if usable, else least-parallel axis. */
+	if( sDir != NULL ) {
+		sUnit[0] = sDir[0];
+		sUnit[1] = sDir[1];
+		sUnit[2] = sDir[2];
+		w = Dot( sUnit, norm );
+		sUnit[0] -= w * norm[0];
+		sUnit[1] -= w * norm[1];
+		sUnit[2] -= w * norm[2];
+	}
+	if( sDir == NULL || !NormalizeSafe( sUnit ) ) {
+		/* Default: use the coordinate axis least parallel to the normal. */
+		axis = ShortAxis( norm );
+		sUnit[0] = sUnit[1] = sUnit[2] = 0;
+		sUnit[axis] = 1;
+		w = Dot( sUnit, norm );
+		sUnit[0] -= w * norm[0];
+		sUnit[1] -= w * norm[1];
+		sUnit[2] -= w * norm[2];
+		Normalize( sUnit );
+	}
+
+	if( tDir != NULL ) {
+		tUnit[0] = tDir[0];
+		tUnit[1] = tDir[1];
+		tUnit[2] = tDir[2];
+		w = Dot( tUnit, norm );
+		tUnit[0] -= w * norm[0];
+		tUnit[1] -= w * norm[1];
+		tUnit[2] -= w * norm[2];
+		/* Make tUnit perpendicular to sUnit as well, so the basis is orthonormal. */
+		w = Dot( tUnit, sUnit );
+		tUnit[0] -= w * sUnit[0];
+		tUnit[1] -= w * sUnit[1];
+		tUnit[2] -= w * sUnit[2];
+	}
+	if( tDir == NULL || !NormalizeSafe( tUnit ) ) {
+		/* Choose tUnit so that (sUnit, tUnit, norm) form a right-handed frame. */
+		tUnit[0] = norm[1]*sUnit[2] - norm[2]*sUnit[1];
+		tUnit[1] = norm[2]*sUnit[0] - norm[0]*sUnit[2];
+		tUnit[2] = norm[0]*sUnit[1] - norm[1]*sUnit[0];
+		Normalize( tUnit );
+	}
+}
+
 /* Determine the polygon normal and project vertices onto the plane
 * of the polygon.
 */
@@ -219,50 +295,58 @@ void tessProjectPolygon( TESStesselator *tess )
 	TESSreal norm[3];
 	TESSreal *sUnit, *tUnit;
 	int i, first, computedNormal = FALSE;
+	int deterministic;
 
 	norm[0] = tess->normal[0];
 	norm[1] = tess->normal[1];
 	norm[2] = tess->normal[2];
+	tess->haveNormal = 0;
 	if( norm[0] == 0 && norm[1] == 0 && norm[2] == 0 ) {
 		ComputeNormal( tess, norm );
 		computedNormal = TRUE;
+	} else {
+		/* Remember the caller direction so output can be made front facing. */
+		tess->haveNormal = 1;
+		tess->facingNormal[0] = tess->normal[0];
+		tess->facingNormal[1] = tess->normal[1];
+		tess->facingNormal[2] = tess->normal[2];
+		Normalize( tess->facingNormal );
 	}
 	sUnit = tess->sUnit;
 	tUnit = tess->tUnit;
 	i = LongAxis( norm );
 
+	/* A caller supplied basis always implies a normal-derived projection. */
+	if( tess->sUnitDir[0] != 0 || tess->sUnitDir[1] != 0 || tess->sUnitDir[2] != 0 ||
+	    tess->tUnitDir[0] != 0 || tess->tUnitDir[1] != 0 || tess->tUnitDir[2] != 0 ) {
+		deterministic = TRUE;
+	} else {
+		deterministic = tess->projectDeterministic;
+	}
+
 #if defined(FOR_TRITE_TEST_PROGRAM) || defined(TRUE_PROJECT)
-	/* Choose the initial sUnit vector to be approximately perpendicular
-	* to the normal.
-	*/
-	Normalize( norm );
-
-	sUnit[i] = 0;
-	sUnit[(i+1)%3] = S_UNIT_X;
-	sUnit[(i+2)%3] = S_UNIT_Y;
-
-	/* Now make it exactly perpendicular */
-	w = Dot( sUnit, norm );
-	sUnit[0] -= w * norm[0];
-	sUnit[1] -= w * norm[1];
-	sUnit[2] -= w * norm[2];
-	Normalize( sUnit );
-
-	/* Choose tUnit so that (sUnit,tUnit,norm) form a right-handed frame */
-	tUnit[0] = norm[1]*sUnit[2] - norm[2]*sUnit[1];
-	tUnit[1] = norm[2]*sUnit[0] - norm[0]*sUnit[2];
-	tUnit[2] = norm[0]*sUnit[1] - norm[1]*sUnit[0];
-	Normalize( tUnit );
-#else
-	/* Project perpendicular to a coordinate axis -- better numerically */
-	sUnit[i] = 0;
-	sUnit[(i+1)%3] = S_UNIT_X;
-	sUnit[(i+2)%3] = S_UNIT_Y;
-
-	tUnit[i] = 0;
-	tUnit[(i+1)%3] = (norm[i] > 0) ? -S_UNIT_Y : S_UNIT_Y;
-	tUnit[(i+2)%3] = (norm[i] > 0) ? S_UNIT_X : -S_UNIT_X;
+	deterministic = TRUE;
 #endif
+
+	if( deterministic ) {
+		const TESSreal *sDir = NULL, *tDir = NULL;
+		if( tess->sUnitDir[0] != 0 || tess->sUnitDir[1] != 0 || tess->sUnitDir[2] != 0 ) {
+			sDir = tess->sUnitDir;
+		}
+		if( tess->tUnitDir[0] != 0 || tess->tUnitDir[1] != 0 || tess->tUnitDir[2] != 0 ) {
+			tDir = tess->tUnitDir;
+		}
+		SetProjectionBasis( norm, sDir, tDir, sUnit, tUnit );
+	} else {
+		/* Project perpendicular to a coordinate axis -- better numerically */
+		sUnit[i] = 0;
+		sUnit[(i+1)%3] = S_UNIT_X;
+		sUnit[(i+2)%3] = S_UNIT_Y;
+
+		tUnit[i] = 0;
+		tUnit[(i+1)%3] = (norm[i] > 0) ? -S_UNIT_Y : S_UNIT_Y;
+		tUnit[(i+2)%3] = (norm[i] > 0) ? S_UNIT_X : -S_UNIT_X;
+	}
 
 	/* Project the vertices onto the sweep plane */
 	for( v = vHead->next; v != vHead; v = v->next )
@@ -273,6 +357,10 @@ void tessProjectPolygon( TESStesselator *tess )
 	if( computedNormal ) {
 		CheckOrientation( tess );
 	}
+	tess->haveBasis = 1;
+	tess->basisNormal[0] = norm[0];
+	tess->basisNormal[1] = norm[1];
+	tess->basisNormal[2] = norm[2];
 
 	/* Compute ST bounds. */
 	first = 1;
@@ -296,6 +384,32 @@ void tessProjectPolygon( TESStesselator *tess )
 
 #define AddWinding(eDst,eSrc)	(eDst->winding += eSrc->winding, \
 	eDst->Sym->winding += eSrc->Sym->winding)
+
+/* Cross product of the loop (Org -> Dst) accumulated over every inside face,
+* dotted with the caller normal. The result's sign tells whether the emitted
+* polygons (whose vertex order follows the face loop) currently face along the
+* caller normal. This uses the actual 3D coordinates, so it is independent of
+* the projection basis and of any sign choices made while fitting the plane. */
+static TESSreal OutputAreaAlongNormal( TESSmesh *mesh, const TESSreal normal[3] )
+{
+	TESSreal area = 0;
+	TESSface *f;
+	TESShalfEdge *e;
+
+	for( f = mesh->fHead.next; f != &mesh->fHead; f = f->next ) {
+		if( !f->inside ) continue;
+		e = f->anEdge;
+		do {
+			TESSreal cr[3];
+			cr[0] = e->Org->coords[1]*e->Dst->coords[2] - e->Org->coords[2]*e->Dst->coords[1];
+			cr[1] = e->Org->coords[2]*e->Dst->coords[0] - e->Org->coords[0]*e->Dst->coords[2];
+			cr[2] = e->Org->coords[0]*e->Dst->coords[1] - e->Org->coords[1]*e->Dst->coords[0];
+			area += 0.5f * Dot( cr, normal );
+			e = e->Lnext;
+		} while( e != f->anEdge );
+	}
+	return area;
+}
 
 /* tessMeshTessellateMonoRegion( face ) tessellates a monotone region
 * (what else would it do??)  The region must consist of a single
@@ -630,6 +744,14 @@ TESStesselator* tessNewTess( TESSalloc* alloc )
 	tess->normal[1] = 0;
 	tess->normal[2] = 0;
 
+	tess->sUnitDir[0] = tess->sUnitDir[1] = tess->sUnitDir[2] = 0;
+	tess->tUnitDir[0] = tess->tUnitDir[1] = tess->tUnitDir[2] = 0;
+	tess->projectDeterministic = 0;
+	tess->haveNormal = 0;
+	tess->facingNormal[0] = tess->facingNormal[1] = tess->facingNormal[2] = 0;
+	tess->haveBasis = 0;
+	tess->basisNormal[0] = tess->basisNormal[1] = tess->basisNormal[2] = 0;
+
 	tess->bmin[0] = 0;
 	tess->bmin[1] = 0;
 	tess->bmax[0] = 0;
@@ -780,6 +902,17 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 		return;
 	}
 
+	// A caller supplied normal is a hard constraint: every emitted polygon must
+	// face along it, independent of how contours were ordered or traced. Decide
+	// once (in 3D) whether the face loops are already front facing; if not, emit
+	// each face in reverse vertex order below.
+	int reverseFaces = 0;
+	if ( tess->haveNormal ) {
+		if ( OutputAreaAlongNormal( mesh, tess->facingNormal ) < 0 ) {
+			reverseFaces = 1;
+		}
+	}
+
 	// Output vertices.
 	for ( v = mesh->vHead.next; v != &mesh->vHead; v = v->next )
 	{
@@ -802,7 +935,7 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 	{
 		if ( !f->inside ) continue;
 
-		// Store polygon
+		TESSindex *polyStart = elements;
 		edge = f->anEdge;
 		faceVerts = 0;
 		do
@@ -820,6 +953,8 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 		// Store polygon connectivity
 		if ( elementType == TESS_CONNECTED_POLYGONS )
 		{
+			TESSindex *neighStart = elements;
+			int n = faceVerts;
 			edge = f->anEdge;
 			do
 			{
@@ -830,6 +965,34 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 			// Fill unused.
 			for (i = faceVerts; i < polySize; ++i)
 				*elements++ = TESS_UNDEF;
+
+			if ( reverseFaces ) {
+				// Reversed slot p covers the same physical edge as original slot
+				// (n-2-p) mod n, so remap neighbour indices to the new vertex
+				// order. The map is its own inverse, so pairwise swaps suffice.
+				int p;
+				for ( p = 0; p < n; p++ ) {
+					int q = (n - 2 - p) % n;
+					if ( q < 0 ) q += n;
+					if ( p < q ) {
+						TESSindex tmp = neighStart[p];
+						neighStart[p] = neighStart[q];
+						neighStart[q] = tmp;
+					}
+				}
+			}
+		}
+
+		if ( reverseFaces ) {
+			// Reverse the polygon's vertex slots in place to flip its facing.
+			int lo = 0, hi = faceVerts - 1;
+			while ( lo < hi ) {
+				TESSindex tmp = polyStart[lo];
+				polyStart[lo] = polyStart[hi];
+				polyStart[hi] = tmp;
+				lo++;
+				hi--;
+			}
 		}
 	}
 }
@@ -899,17 +1062,49 @@ void OutputContours( TESStesselator *tess, TESSmesh *mesh, int vertexSize )
 
 		vertCount = 0;
 		start = edge = f->anEdge;
-		do
-		{
-			*verts++ = edge->Org->coords[0];
-			*verts++ = edge->Org->coords[1];
-			if ( vertexSize > 2 )
-				*verts++ = edge->Org->coords[2];
-			*vertInds++ = edge->Org->idx;
-			++vertCount;
-			edge = edge->Lnext;
+
+		// With a caller supplied normal every contour must be wound so it faces
+		// along the normal. Decide per loop, in 3D, and walk backwards if needed.
+		int reverseLoop = 0;
+		if ( tess->haveNormal ) {
+			TESSreal area = 0;
+			TESShalfEdge *le = start;
+			do {
+				TESSreal cr[3];
+				cr[0] = le->Org->coords[1]*le->Dst->coords[2] - le->Org->coords[2]*le->Dst->coords[1];
+				cr[1] = le->Org->coords[2]*le->Dst->coords[0] - le->Org->coords[0]*le->Dst->coords[2];
+				cr[2] = le->Org->coords[0]*le->Dst->coords[1] - le->Org->coords[1]*le->Dst->coords[0];
+				area += 0.5f * Dot( cr, tess->facingNormal );
+				le = le->Lnext;
+			} while( le != start );
+			if ( area < 0 ) reverseLoop = 1;
 		}
-		while ( edge != start );
+
+		if ( !reverseLoop ) {
+			do
+			{
+				*verts++ = edge->Org->coords[0];
+				*verts++ = edge->Org->coords[1];
+				if ( vertexSize > 2 )
+					*verts++ = edge->Org->coords[2];
+				*vertInds++ = edge->Org->idx;
+				++vertCount;
+				edge = edge->Lnext;
+			}
+			while ( edge != start );
+		} else {
+			do
+			{
+				edge = edge->Lprev;
+				*verts++ = edge->Org->coords[0];
+				*verts++ = edge->Org->coords[1];
+				if ( vertexSize > 2 )
+					*verts++ = edge->Org->coords[2];
+				*vertInds++ = edge->Org->idx;
+				++vertCount;
+			}
+			while ( edge != start );
+		}
 
 		elements[0] = startVert;
 		elements[1] = vertCount;
@@ -1006,7 +1201,55 @@ void tessSetOption( TESStesselator *tess, int option, int value )
 	case TESS_REVERSE_CONTOURS:
 		tess->reverseContours = value > 0 ? 1 : 0;
 		break;
+	case TESS_DETERMINISTIC_PROJECTION:
+		tess->projectDeterministic = value > 0 ? 1 : 0;
+		break;
 	}
+}
+
+void tessSetProjectionBasis( TESStesselator *tess, const TESSreal* sDir, const TESSreal* tDir )
+{
+	if ( sDir == NULL && tDir == NULL ) {
+		/* Restore automatic axis selection. */
+		tess->sUnitDir[0] = tess->sUnitDir[1] = tess->sUnitDir[2] = 0;
+		tess->tUnitDir[0] = tess->tUnitDir[1] = tess->tUnitDir[2] = 0;
+		return;
+	}
+	if ( sDir != NULL ) {
+		tess->sUnitDir[0] = sDir[0];
+		tess->sUnitDir[1] = sDir[1];
+		tess->sUnitDir[2] = sDir[2];
+	} else {
+		tess->sUnitDir[0] = tess->sUnitDir[1] = tess->sUnitDir[2] = 0;
+	}
+	if ( tDir != NULL ) {
+		tess->tUnitDir[0] = tDir[0];
+		tess->tUnitDir[1] = tDir[1];
+		tess->tUnitDir[2] = tDir[2];
+	} else {
+		tess->tUnitDir[0] = tess->tUnitDir[1] = tess->tUnitDir[2] = 0;
+	}
+}
+
+int tessGetProjectionBasis( TESStesselator *tess, TESSreal* sUnit, TESSreal* tUnit, TESSreal* normal )
+{
+	if ( !tess->haveBasis ) return 0;
+	if ( sUnit != NULL ) {
+		sUnit[0] = tess->sUnit[0];
+		sUnit[1] = tess->sUnit[1];
+		sUnit[2] = tess->sUnit[2];
+	}
+	if ( tUnit != NULL ) {
+		tUnit[0] = tess->tUnit[0];
+		tUnit[1] = tess->tUnit[1];
+		tUnit[2] = tess->tUnit[2];
+	}
+	if ( normal != NULL ) {
+		normal[0] = tess->basisNormal[0];
+		normal[1] = tess->basisNormal[1];
+		normal[2] = tess->basisNormal[2];
+	}
+	return 1;
 }
 
 
@@ -1030,6 +1273,7 @@ int tessTesselate( TESStesselator *tess, int windingRule, int elementType,
 	}
 
 	tess->vertexIndexCounter = 0;
+	tess->haveBasis = 0;
 
 	if (normal)
 	{

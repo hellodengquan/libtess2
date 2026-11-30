@@ -55,6 +55,13 @@ struct TESStesselator {
 	TESSreal normal[3];	/* user-specified normal (if provided) */
 	TESSreal sUnit[3];	/* unit vector in s-direction (debugging) */
 	TESSreal tUnit[3];	/* unit vector in t-direction (debugging) */
+	TESSreal sUnitDir[3];	/* optional user projection axis for s (zeros = auto) */
+	TESSreal tUnitDir[3];	/* optional user projection axis for t (zeros = auto) */
+	int projectDeterministic; /* TESS_DETERMINISTIC_PROJECTION: derive basis from the normal */
+	int haveNormal;         /* caller supplied a normal; output must face along it */
+	TESSreal facingNormal[3]; /* normalized caller normal used for front-facing output */
+	int haveBasis;          /* a projection basis has been computed for the last run */
+	TESSreal basisNormal[3]; /* normal that the last projection basis was built for */
 
 	TESSreal bmin[2];
 	TESSreal bmax[2];

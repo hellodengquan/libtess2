@@ -122,11 +122,22 @@ enum TessElementType
 // TESS_REVERSE_CONTOURS
 //   If enabled, tessAddContour() will treat CW contours as CCW and vice versa
 //   Disabled by default.
+//
+// TESS_DETERMINISTIC_PROJECTION
+//   If enabled, the sweep plane basis is derived from the polygon normal instead
+//   of from the longest coordinate axis of the normal. This makes the projection
+//   direction a pure function of the supplied (or computed) normal, so the same
+//   input always produces the same projected coordinates and the output triangle
+//   winding follows the normal. The choice no longer changes when contours are
+//   added, reordered or reversed. Disabled by default, which keeps the historical
+//   axis-aligned projection.
+//   The basis can be pinned explicitly with tessSetProjectionBasis().
 
 enum TessOption
 {
 	TESS_CONSTRAINED_DELAUNAY_TRIANGULATION,
-	TESS_REVERSE_CONTOURS
+	TESS_REVERSE_CONTOURS,
+	TESS_DETERMINISTIC_PROJECTION
 };
 
 typedef float TESSreal;
@@ -213,6 +224,37 @@ void tessAddContour( TESStesselator *tess, int size, const void* pointer, int st
 //  value - 1 if enabled, 0 if disabled.
 void tessSetOption( TESStesselator *tess, int option, int value );
 
+// tessSetProjectionBasis() - Supplies the in-plane projection axes used by the
+// sweep, overriding the automatically chosen basis.
+// Parameters:
+//   tess - pointer to tesselator object.
+//   sDir - direction projected onto the sweep s axis. Pass NULL to clear a
+//          previously set basis (with tDir also NULL).
+//   tDir - direction projected onto the sweep t axis.
+// The pair is made perpendicular to the polygon normal before use, so it only
+// influences how strongly skewed input is compressed; vertex locations in the
+// output are unaffected. Make (sDir, tDir) right-handed with respect to the
+// caller normal so that polygons remain front facing. Because the basis no
+// longer depends on the contours, repeated runs and reordered/reversed contours
+// project identically. Setting a basis also enables TESS_DETERMINISTIC_PROJECTION
+// behaviour for the next tessTesselate() call. Supplying NULL for both entries
+// restores automatic selection.
+void tessSetProjectionBasis( TESStesselator *tess, const TESSreal* sDir, const TESSreal* tDir );
+
+// tessGetProjectionBasis() - Reports the sweep plane basis actually used.
+// Parameters:
+//   tess - pointer to tesselator object.
+//   sUnit - output buffer of 3 TESSreal, receives the s axis (may be NULL).
+//   tUnit - output buffer of 3 TESSreal, receives the t axis (may be NULL).
+//   normal - output buffer of 3 TESSreal, receives the normal the basis used
+//            (may be NULL).
+// The vectors are filled after a tessTesselate() call has projected the input,
+// and are reproducible for identical input under TESS_DETERMINISTIC_PROJECTION
+// or a caller supplied basis. They let callers audit the chosen projection
+// direction without depending on internal state. Returns 1 if a basis is
+// available, 0 otherwise.
+int tessGetProjectionBasis( TESStesselator *tess, TESSreal* sUnit, TESSreal* tUnit, TESSreal* normal );
+
 // tessTesselate() - tesselate contours.
 // Parameters:
 //   tess - pointer to tesselator object.
@@ -221,6 +263,9 @@ void tessSetOption( TESStesselator *tess, int option, int value );
 //   polySize - defines maximum vertices per polygons if output is polygons.
 //   vertexSize - defines the number of coordinates in tesselation result vertex, must be 2 or 3.
 //   normal - defines the normal of the input contours, of null the normal is calculated automatically.
+//            When supplied, the output polygons are wound so that they face along this normal,
+//            independent of the order in which the contours were added or the direction in
+//            which they were traced.
 // Returns:
 //   1 if succeed, 0 if failed (tessGetStatus can be used after to get a more
 //   specific failure status)
