@@ -658,6 +658,8 @@ TESStesselator* tessNewTess( TESSalloc* alloc )
 	tess->vertexCount = 0;
 	tess->elements = 0;
 	tess->elementCount = 0;
+	tess->edgeTags = 0;
+	tess->edgeTagCount = 0;
 
 	return tess;
 }
@@ -685,6 +687,10 @@ void tessDeleteTess( TESStesselator *tess )
 		alloc.memfree( alloc.userData, tess->elements );
 		tess->elements = 0;
 	}
+	if (tess->edgeTags != NULL) {
+		alloc.memfree( alloc.userData, tess->edgeTags );
+		tess->edgeTags = 0;
+	}
 
 	alloc.memfree( alloc.userData, tess );
 }
@@ -708,6 +714,7 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 	int maxVertexCount = 0;
 	int faceVerts, i;
 	TESSindex *elements = 0;
+	TESSindex *edgeTags = 0;
 	TESSreal *vert;
 
 	// Assume that the input data is triangles now.
@@ -720,6 +727,10 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 			return;
 		}
 	}
+
+	// Classify boundary and hole edges on the final mesh topology.
+	// Constraint provenance tags were carried over from the input contours.
+	tessMeshClassifyBoundaryEdges( mesh );
 
 	// Mark unused
 	for ( v = mesh->vHead.next; v != &mesh->vHead; v = v->next )
@@ -763,6 +774,16 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 		return;
 	}
 
+	// One tag per polygon edge slot, matching the elements array layout.
+	tess->edgeTagCount = maxFaceCount * polySize;
+	tess->edgeTags = (TESSindex*)tess->alloc.memalloc( tess->alloc.userData,
+													   sizeof(TESSindex) * tess->edgeTagCount );
+	if (!tess->edgeTags)
+	{
+		tess->status = TESS_STATUS_OUT_OF_MEMORY;
+		return;
+	}
+
 	tess->vertexCount = maxVertexCount;
 	tess->vertices = (TESSreal*)tess->alloc.memalloc( tess->alloc.userData,
 													 sizeof(TESSreal) * tess->vertexCount * vertexSize );
@@ -798,6 +819,7 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 
 	// Output indices.
 	elements = tess->elements;
+	edgeTags = tess->edgeTags;
 	for ( f = mesh->fHead.next; f != &mesh->fHead; f = f->next )
 	{
 		if ( !f->inside ) continue;
@@ -809,13 +831,17 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 		{
 			v = edge->Org;
 			*elements++ = v->n;
+			*edgeTags++ = edge->tags;
 			faceVerts++;
 			edge = edge->Lnext;
 		}
 		while (edge != f->anEdge);
 		// Fill unused.
 		for (i = faceVerts; i < polySize; ++i)
+		{
 			*elements++ = TESS_UNDEF;
+			*edgeTags++ = TESS_EDGE_UNCLASSIFIED;
+		}
 
 		// Store polygon connectivity
 		if ( elementType == TESS_CONNECTED_POLYGONS )
@@ -824,12 +850,18 @@ void OutputPolymesh( TESStesselator *tess, TESSmesh *mesh, int elementType, int 
 			do
 			{
 				*elements++ = GetNeighbourFace( edge );
+				// The neighbour slots do not describe an edge, leave them
+				// unclassified so the tag array stays index aligned.
+				*edgeTags++ = TESS_EDGE_UNCLASSIFIED;
 				edge = edge->Lnext;
 			}
 			while (edge != f->anEdge);
 			// Fill unused.
 			for (i = faceVerts; i < polySize; ++i)
+			{
 				*elements++ = TESS_UNDEF;
+				*edgeTags++ = TESS_EDGE_UNCLASSIFIED;
+			}
 		}
 	}
 }
@@ -842,11 +874,16 @@ void OutputContours( TESStesselator *tess, TESSmesh *mesh, int vertexSize )
 	TESSreal *verts = 0;
 	TESSindex *elements = 0;
 	TESSindex *vertInds = 0;
+	TESSindex *edgeTags = 0;
 	int startVert = 0;
 	int vertCount = 0;
 
 	tess->vertexCount = 0;
 	tess->elementCount = 0;
+	tess->edgeTagCount = 0;
+
+	// Classify the remaining edges: at this point only boundary edges exist.
+	tessMeshClassifyBoundaryEdges( mesh );
 
 	for ( f = mesh->fHead.next; f != &mesh->fHead; f = f->next )
 	{
@@ -887,9 +924,20 @@ void OutputContours( TESStesselator *tess, TESSmesh *mesh, int vertexSize )
 		return;
 	}
 
+	// One tag per output contour vertex, i.e. one per boundary edge.
+	tess->edgeTagCount = tess->vertexCount;
+	tess->edgeTags = (TESSindex*)tess->alloc.memalloc( tess->alloc.userData,
+													   sizeof(TESSindex) * tess->edgeTagCount );
+	if (!tess->edgeTags)
+	{
+		tess->status = TESS_STATUS_OUT_OF_MEMORY;
+		return;
+	}
+
 	verts = tess->vertices;
 	elements = tess->elements;
 	vertInds = tess->vertexIndices;
+	edgeTags = tess->edgeTags;
 
 	startVert = 0;
 
@@ -906,6 +954,7 @@ void OutputContours( TESStesselator *tess, TESSmesh *mesh, int vertexSize )
 			if ( vertexSize > 2 )
 				*verts++ = edge->Org->coords[2];
 			*vertInds++ = edge->Org->idx;
+			*edgeTags++ = edge->tags;
 			++vertCount;
 			edge = edge->Lnext;
 		}
@@ -993,6 +1042,18 @@ void tessAddContour( TESStesselator *tess, int size, const void* vertices,
 		*/
         e->winding = tess->reverseContours ? -1 : 1;
         e->Sym->winding = tess->reverseContours ? 1 : -1;
+
+		/* Record that this edge (and every split sub-segment derived from it)
+		* originates from a client supplied input contour. A contour added
+		* with TESS_REVERSE_CONTOURS is a hole contour, so remember that
+		* provenance on the edge too; it survives edge splitting and is used
+		* later to classify hole boundaries without any geometric loop walk. */
+		e->tags |= TESS_EDGE_CONSTRAINT;
+		e->Sym->tags |= TESS_EDGE_CONSTRAINT;
+		if( tess->reverseContours ) {
+			e->tags |= TESS_EDGE_HOLE_BOUNDARY;
+			e->Sym->tags |= TESS_EDGE_HOLE_BOUNDARY;
+		}
 	}
 }
 
@@ -1028,6 +1089,11 @@ int tessTesselate( TESStesselator *tess, int windingRule, int elementType,
 		tess->alloc.memfree( tess->alloc.userData, tess->vertexIndices );
 		tess->vertexIndices = 0;
 	}
+	if (tess->edgeTags != NULL) {
+		tess->alloc.memfree( tess->alloc.userData, tess->edgeTags );
+		tess->edgeTags = 0;
+	}
+	tess->edgeTagCount = 0;
 
 	tess->vertexIndexCounter = 0;
 
@@ -1124,6 +1190,16 @@ int tessGetElementCount( TESStesselator *tess )
 const int* tessGetElements( TESStesselator *tess )
 {
 	return tess->elements;
+}
+
+int tessGetEdgeTagCount( TESStesselator *tess )
+{
+	return tess->edgeTagCount;
+}
+
+const TESSindex* tessGetEdgeTags( TESStesselator *tess )
+{
+	return tess->edgeTags;
 }
 
 TESSstatus tessGetStatus( TESStesselator *tess )

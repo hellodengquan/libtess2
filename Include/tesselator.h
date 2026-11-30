@@ -129,6 +129,52 @@ enum TessOption
 	TESS_REVERSE_CONTOURS
 };
 
+// Edge classification tags returned by tessGetEdgeTags().
+// The tags are bit flags which describe the provenance of each edge in
+// the tesselation output. The tags array uses the same indexing as the
+// polygon vertex indices returned by tessGetElements(): for element i and
+// polygon edge j, the tag is at index i * polySize + j. For
+// TESS_BOUNDARY_CONTOURS output, one tag is stored per contour vertex
+// (matching tessGetVertexCount()). Tags are zero for unused polygon slots
+// (entries filled with TESS_UNDEF).
+//
+// TESS_EDGE_CONSTRAINT
+//   The edge originates from an input contour segment added with
+//   tessAddContour(). When input segments cross or are split at a vertex,
+//   every split sub-segment keeps this flag, so output triangle edges can
+//   always be traced back to the input constraints they came from.
+//
+// TESS_EDGE_BOUNDARY
+//   The edge lies on the boundary of the filled polygon, i.e. it separates
+//   an interior face from the exterior. Edges without this flag are
+//   interior diagonals created by the triangulator and can be flipped or
+//   removed during mesh editing without touching the input outline.
+//
+// TESS_EDGE_HOLE_BOUNDARY
+//   The edge borders a hole. Only set together with TESS_EDGE_BOUNDARY.
+//   A boundary edge without this flag belongs to the outer polygon
+//   boundary. Hole edges come from contours added with TESS_REVERSE_CONTOURS.
+//
+// Typical tag values:
+//   0                                  interior triangulation diagonal
+//   TESS_EDGE_CONSTRAINT               interior input constraint (e.g. an
+//                                      edge shared by two input contours)
+//   TESS_EDGE_CONSTRAINT|TESS_EDGE_BOUNDARY
+//                                      outer polygon boundary edge
+//   TESS_EDGE_CONSTRAINT|TESS_EDGE_BOUNDARY|TESS_EDGE_HOLE_BOUNDARY
+//                                      hole boundary edge
+//
+// The boundary flag itself is derived from the sweep winding number: an edge
+// whose winding is non-zero separates the filled region from the exterior or
+// a hole, while interior triangulation diagonals have zero winding.
+enum TessEdgeTag
+{
+	TESS_EDGE_UNCLASSIFIED   = 0,
+	TESS_EDGE_CONSTRAINT     = 1 << 0,
+	TESS_EDGE_BOUNDARY       = 1 << 1,
+	TESS_EDGE_HOLE_BOUNDARY  = 1 << 2,
+};
+
 typedef float TESSreal;
 typedef int TESSindex;
 typedef struct TESStesselator TESStesselator;
@@ -243,6 +289,18 @@ int tessGetElementCount( TESStesselator *tess );
 
 // tessGetElements() - Returns pointer to the first element.
 const TESSindex* tessGetElements( TESStesselator *tess );
+
+// tessGetEdgeTagCount() - Returns number of edge tags returned by
+// tessGetEdgeTags(). Equals tessGetElementCount() * polySize for polygon
+// element types, and tessGetVertexCount() for TESS_BOUNDARY_CONTOURS.
+// Returns 0 before a successful tessTesselate() call.
+int tessGetEdgeTagCount( TESStesselator *tess );
+
+// tessGetEdgeTags() - Returns pointer to the first edge tag.
+// Each entry is a bitwise combination of TessEdgeTag values. The array
+// indexing matches tessGetElements(): one tag per polygon edge slot, in
+// face order and CCW edge order within each face.
+const TESSindex* tessGetEdgeTags( TESStesselator *tess );
 
 typedef enum TESSstatus {
   TESS_STATUS_OK,

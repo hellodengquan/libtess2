@@ -144,6 +144,7 @@ struct TESShalfEdge {
 	int winding;    /* change in winding number when crossing
 						  from the right face to the left face */
 	int mark; /* Used by the Edge Flip algorithm */
+	TESSindex tags; /* edge provenance, bitwise combination of TessEdgeTag */
 };
 
 #define Rface   Sym->Lface
@@ -259,6 +260,20 @@ void tessMeshDeleteMesh( TESSalloc* alloc, TESSmesh *mesh );
 void tessMeshZapFace( TESSmesh *mesh, TESSface *fZap );
 
 void tessMeshFlipEdge( TESSmesh *mesh, TESShalfEdge *edge );
+
+/* tessMeshClassifyBoundaryEdges() finalizes the edge classification stored
+* on the half-edges, combining input provenance with sweep winding data:
+*  - TESS_EDGE_CONSTRAINT and TESS_EDGE_HOLE_BOUNDARY were recorded when the
+*    contours were added (a hole contour is one added with
+*    TESS_REVERSE_CONTOURS) and are preserved through edge splitting;
+*  - an edge with a non-zero winding is tagged TESS_EDGE_BOUNDARY (crossing
+*    it changes the winding number, so it separates the filled region from
+*    the exterior or a hole); zero-winding edges remain interior
+*    triangulation diagonals.
+* Hence an outer boundary edge is constraint+boundary and a hole boundary
+* edge is constraint+boundary+hole. The result is set on both half-edges.
+*/
+void tessMeshClassifyBoundaryEdges( TESSmesh *mesh );
 
 #ifdef NDEBUG
 #define tessMeshCheckMesh( mesh )

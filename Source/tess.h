@@ -78,6 +78,8 @@ struct TESStesselator {
 	int vertexCount;
 	TESSindex *elements;
 	int elementCount;
+	TESSindex *edgeTags;	/* per-output-edge classification (TessEdgeTag) */
+	int edgeTagCount;
 
 	TESSalloc alloc;
 

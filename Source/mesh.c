@@ -81,6 +81,7 @@ static TESShalfEdge *MakeEdge( TESSmesh* mesh, TESShalfEdge *eNext )
 	e->winding = 0;
 	e->activeRegion = NULL;
 	e->mark = 0;
+	e->tags = 0;
 
 	eSym->Sym = e;
 	eSym->Onext = eSym;
@@ -90,6 +91,7 @@ static TESShalfEdge *MakeEdge( TESSmesh* mesh, TESShalfEdge *eNext )
 	eSym->winding = 0;
 	eSym->activeRegion = NULL;
 	eSym->mark = 0;
+	eSym->tags = 0;
 
 	return e;
 }
@@ -469,6 +471,10 @@ TESShalfEdge *tessMeshSplitEdge( TESSmesh *mesh, TESShalfEdge *eOrg )
 	eNew->Rface = eOrg->Rface;
 	eNew->winding = eOrg->winding;	/* copy old winding information */
 	eNew->Sym->winding = eOrg->Sym->winding;
+	/* Splitting a constraint edge (e.g. at an intersection) produces two
+	* sub-segments which both belong to the same input constraint. */
+	eNew->tags = eOrg->tags;
+	eNew->Sym->tags = eOrg->Sym->tags;
 
 	return eNew;
 }
@@ -631,6 +637,7 @@ TESSmesh *tessMeshNewMesh( TESSalloc* alloc )
 	e->Lface = NULL;
 	e->winding = 0;
 	e->activeRegion = NULL;
+	e->tags = 0;
 
 	eSym->next = eSym;
 	eSym->Sym = e;
@@ -640,6 +647,7 @@ TESSmesh *tessMeshNewMesh( TESSalloc* alloc )
 	eSym->Lface = NULL;
 	eSym->winding = 0;
 	eSym->activeRegion = NULL;
+	eSym->tags = 0;
 
 	return mesh;
 }
@@ -826,6 +834,50 @@ void tessMeshFlipEdge( TESSmesh *mesh, TESShalfEdge *edge )
 	assert(bOrg->anEdge->Org == bOrg);
 
 	assert(a0->Oprev->Onext->Org == a0->Org);
+
+	/* The flipped edge is a new diagonal which does not follow the original
+	* edge, so it is no longer part of any input constraint. Boundary
+	* classification tags are recomputed later from the final topology. */
+	a0->tags = 0;
+	b0->tags = 0;
+}
+
+void tessMeshClassifyBoundaryEdges( TESSmesh *mesh )
+{
+	TESShalfEdge *e, *eHead = &mesh->eHead;
+
+	/* Drop any previous boundary classification, but keep the provenance
+	* bits recorded when the contours were added:
+	*  - TESS_EDGE_CONSTRAINT marks every edge originating from an input
+	*    contour (including all split sub-segments);
+	*  - TESS_EDGE_HOLE_BOUNDARY marks edges of contours added with
+	*    TESS_REVERSE_CONTOURS, i.e. hole contours.
+	* The global edge list stores each edge pair once, so reset both
+	* half-edges to keep their tags identical. */
+	for( e = eHead->next; e != eHead; e = e->next ) {
+		e->tags &= ( TESS_EDGE_CONSTRAINT | TESS_EDGE_HOLE_BOUNDARY );
+		e->Sym->tags &= ( TESS_EDGE_CONSTRAINT | TESS_EDGE_HOLE_BOUNDARY );
+	}
+
+	/* Boundary edges are exactly the edges which still carry a non-zero
+	* winding number after the sweep: crossing one changes the winding
+	* number, so it separates the filled region from the exterior or from a
+	* hole. Interior triangulation diagonals (and the sweep's temporary
+	* edges) have winding zero. This depends only on the winding field and
+	* works whether or not exterior faces have been zapped to NULL, and for
+	* every winding rule. */
+	for( e = eHead->next; e != eHead; e = e->next ) {
+		if( e->winding != 0 ) {
+			e->tags |= TESS_EDGE_BOUNDARY;
+			e->Sym->tags |= TESS_EDGE_BOUNDARY;
+		} else {
+			/* A hole-contour edge which ended up interior (zero winding, for
+			* example because it is shared by coincident contours) is not a
+			* boundary, so it must not report the hole boundary flag. */
+			e->tags &= ~TESS_EDGE_HOLE_BOUNDARY;
+			e->Sym->tags &= ~TESS_EDGE_HOLE_BOUNDARY;
+		}
+	}
 }
 
 #ifdef DELETE_BY_ZAPPING
