@@ -1122,6 +1122,11 @@ static void InitEdgeDict( TESStesselator *tess )
 /*
 * We maintain an ordering of edge intersections with the sweep line.
 * This order is maintained in a dynamic dictionary.
+*
+* The sentinels are placed around the bounding box of the contours which
+* participate in the current sweep (tess->sweepBmin/sweepBmax).  When all
+* contours are swept together this is the same as the global bounding box;
+* when independent groups are swept separately it is the group's box.
 */
 {
 	TESSreal w, h;
@@ -1131,13 +1136,13 @@ static void InitEdgeDict( TESStesselator *tess )
 	if (tess->dict == NULL) longjmp(tess->env,1);
 
 	/* If the bbox is empty, ensure that sentinels are not coincident by slightly enlarging it. */
-	w = (tess->bmax[0] - tess->bmin[0]) + (TESSreal)0.01;
-	h = (tess->bmax[1] - tess->bmin[1]) + (TESSreal)0.01;
+	w = (tess->sweepBmax[0] - tess->sweepBmin[0]) + (TESSreal)0.01;
+	h = (tess->sweepBmax[1] - tess->sweepBmin[1]) + (TESSreal)0.01;
 
-	smin = tess->bmin[0] - w;
-    smax = tess->bmax[0] + w;
-    tmin = tess->bmin[1] - h;
-    tmax = tess->bmax[1] + h;
+	smin = tess->sweepBmin[0] - w;
+	smax = tess->sweepBmax[0] + w;
+	tmin = tess->sweepBmin[1] - h;
+	tmax = tess->sweepBmax[1] + h;
 
 	AddSentinel( tess, smin, smax, tmin );
 	AddSentinel( tess, smin, smax, tmax );
@@ -1203,36 +1208,55 @@ static void RemoveDegenerateEdges( TESStesselator *tess )
 	}
 }
 
-static int InitPriorityQ( TESStesselator *tess )
+static int InitPriorityQ( TESStesselator *tess, TESSvertex **groupVerts, int groupVertsCount )
 /*
-* Insert all vertices into the priority queue which determines the
-* order in which vertices cross the sweep line.
+* Insert the vertices of one group into the priority queue which determines
+* the order in which vertices cross the sweep line.  "groupVerts" is the
+* contiguous slice of vertices already collected for the group (see
+* tessComputeInterior), so the work is proportional to the group's size.
+* When "groupVerts" is NULL, all vertices in the mesh are inserted (this is
+* the single-group case, where the slice would just be the whole list).
 */
 {
 	PriorityQ *pq;
-	TESSvertex *v, *vHead;
-	int vertexCount = 0;
-	
-	vHead = &tess->mesh->vHead;
-	for( v = vHead->next; v != vHead; v = v->next ) {
-		vertexCount++;
+	TESSvertex *v, *vHead = &tess->mesh->vHead;
+	int vertexCount, i;
+
+	if( groupVerts == NULL ) {
+		vertexCount = 0;
+		for( v = vHead->next; v != vHead; v = v->next ) vertexCount++;
+	} else {
+		vertexCount = groupVertsCount;
 	}
+
 	/* Make sure there is enough space for sentinels. */
 	vertexCount += MAX( 8, tess->alloc.extraVertices );
-	
+
 	pq = tess->pq = pqNewPriorityQ( &tess->alloc, vertexCount, (int (*)(PQkey, PQkey)) tesvertLeq );
 	if (pq == NULL) return 0;
 
-	vHead = &tess->mesh->vHead;
-	for( v = vHead->next; v != vHead; v = v->next ) {
-		v->pqHandle = pqInsert( &tess->alloc, pq, v );
-		if (v->pqHandle == INV_HANDLE)
-			break;
-	}
-	if (v != vHead || !pqInit( &tess->alloc, pq ) ) {
-		pqDeletePriorityQ( &tess->alloc, tess->pq );
-		tess->pq = NULL;
-		return 0;
+	if( groupVerts == NULL ) {
+		for( v = vHead->next; v != vHead; v = v->next ) {
+			v->pqHandle = pqInsert( &tess->alloc, pq, v );
+			if (v->pqHandle == INV_HANDLE)
+				break;
+		}
+		if (v != vHead || !pqInit( &tess->alloc, pq ) ) {
+			pqDeletePriorityQ( &tess->alloc, tess->pq );
+			tess->pq = NULL;
+			return 0;
+		}
+	} else {
+		for( i = 0; i < groupVertsCount; ++i ) {
+			groupVerts[i]->pqHandle = pqInsert( &tess->alloc, pq, groupVerts[i] );
+			if (groupVerts[i]->pqHandle == INV_HANDLE)
+				break;
+		}
+		if (i != groupVertsCount || !pqInit( &tess->alloc, pq ) ) {
+			pqDeletePriorityQ( &tess->alloc, tess->pq );
+			tess->pq = NULL;
+			return 0;
+		}
 	}
 
 	return 1;
@@ -1279,25 +1303,218 @@ static int RemoveDegenerateFaces( TESStesselator *tess, TESSmesh *mesh )
 	return 1;
 }
 
-int tessComputeInterior( TESStesselator *tess )
+struct TessGroupBounds {
+	TESSreal sMin, tMin, sMax, tMax;
+};
+
+static int GroupBoxesOverlap( const struct TessGroupBounds *a, const struct TessGroupBounds *b )
+{
+	/* Overlapping or merely touching boxes must stay together: contours can
+	* only interact if their boxes overlap, and touching boxes may share
+	* coincident vertices which must still be merged exactly as in the
+	* global sweep. */
+	return !( a->sMax < b->sMin || b->sMax < a->sMin ||
+			  a->tMax < b->tMin || b->tMax < a->tMin );
+}
+
+static void UnionGroupBounds( struct TessGroupBounds *dst, const struct TessGroupBounds *src )
+{
+	if( src->sMin < dst->sMin ) dst->sMin = src->sMin;
+	if( src->sMax > dst->sMax ) dst->sMax = src->sMax;
+	if( src->tMin < dst->tMin ) dst->tMin = src->tMin;
+	if( src->tMax > dst->tMax ) dst->tMax = src->tMax;
+}
+
+static void tessAssignGroups( TESStesselator *tess )
 /*
-* tessComputeInterior( tess ) computes the planar arrangement specified
-* by the given contours, and further subdivides this arrangement
-* into regions.  Each region is marked "inside" if it belongs
-* to the polygon, according to the rule given by tess->windingRule.
-* Each interior region is guaranteed be monotone.
+* Partition the input contours into independent groups.
+*
+* The line sweep is global by design: every contour contributes to the same
+* planar arrangement and winding numbers accumulate across all contours.
+* However, if the contours can be split into sets whose projected bounding
+* boxes are pairwise disjoint, the sets cannot interact -- no edge of one
+* set can cross or touch an edge of another, and a region can only be
+* "inside" with respect to its own set.  Each group can then be swept as an
+* independent sub-problem, keeping the sweep line local to one group.
+*
+* This only affects the order in which the (summed) winding numbers are
+* accumulated.  The mesh itself, and therefore the global vertex indices
+* (v->idx, assigned by tessAddContour) and the face neighbour indices
+* produced by OutputPolymesh/OutputContours, are untouched.
+*
+* Each contour is identified by the contour index stored in v->group when
+* the contour was added (see tessAddContour).  We compute per-contour boxes,
+* union any pair whose boxes overlap (including touching), and finally give
+* every vertex the dense index of its group.  If a group is empty (only
+* possible for degenerate input) it is skipped; the caller falls back to a
+* single global group when fewer than two groups remain.
+*/
+{
+	TESSmesh *mesh = tess->mesh;
+	TESSvertex *v, *vHead = &mesh->vHead;
+	struct TessGroupBounds *contourBoxes;
+	struct TessGroupBounds *groupBoxes;
+	int *groupOfContour;
+	int contourCount = tess->contourCount;
+	int groupCount, i, j, merged;
+
+	tess->groupCount = 0;
+	if( contourCount < 2 || vHead->next == vHead ) return;
+
+	contourBoxes = (struct TessGroupBounds *)tess->alloc.memalloc( tess->alloc.userData,
+																 sizeof(struct TessGroupBounds) * contourCount );
+	groupBoxes = (struct TessGroupBounds *)tess->alloc.memalloc( tess->alloc.userData,
+															   sizeof(struct TessGroupBounds) * contourCount );
+	groupOfContour = (int *)tess->alloc.memalloc( tess->alloc.userData,
+												  sizeof(int) * contourCount );
+	if( contourBoxes == NULL || groupBoxes == NULL || groupOfContour == NULL ) {
+		if( contourBoxes != NULL ) tess->alloc.memfree( tess->alloc.userData, contourBoxes );
+		if( groupBoxes != NULL ) tess->alloc.memfree( tess->alloc.userData, groupBoxes );
+		if( groupOfContour != NULL ) tess->alloc.memfree( tess->alloc.userData, groupOfContour );
+		return;	/* fall back to the global sweep */
+	}
+
+	/* Contours which ended up with no vertices (empty or fully degenerate
+	* input) keep an inverted box so that they can never overlap anything. */
+	for( i = 0; i < contourCount; ++i ) {
+		contourBoxes[i].sMin = contourBoxes[i].tMin = FLT_MAX;
+		contourBoxes[i].sMax = contourBoxes[i].tMax = -FLT_MAX;
+		groupOfContour[i] = i;
+	}
+
+	/* Accumulate each contour's bounding box.  A contour's vertices all carry
+	* their contour index in v->group, assigned by tessAddContour(). */
+	for( v = vHead->next; v != vHead; v = v->next ) {
+		int c = v->group;
+		if( c < 0 || c >= contourCount ) continue;
+		if( v->s < contourBoxes[c].sMin ) contourBoxes[c].sMin = v->s;
+		if( v->s > contourBoxes[c].sMax ) contourBoxes[c].sMax = v->s;
+		if( v->t < contourBoxes[c].tMin ) contourBoxes[c].tMin = v->t;
+		if( v->t > contourBoxes[c].tMax ) contourBoxes[c].tMax = v->t;
+	}
+
+	/*
+	* Merge contours into groups.  Two groups must stay together whenever any
+	* contour of one overlaps any contour of the other, because such contours
+	* could share vertices or cross.  We iterate until no two distinct groups
+	* overlap; the hull of each group is recomputed from the original
+	* (immutable) contour boxes after every merge, so the test is exact.
+	*/
+	for( i = 0; i < contourCount; ++i ) groupBoxes[i] = contourBoxes[i];
+	do {
+		merged = FALSE;
+		for( i = 0; i < contourCount; ++i ) {
+			if( groupOfContour[i] != i ) continue;	/* only consider group roots */
+			for( j = i + 1; j < contourCount; ++j ) {
+				if( groupOfContour[j] != j ) continue;
+				if( !GroupBoxesOverlap( &groupBoxes[i], &groupBoxes[j] ) ) continue;
+
+				/* Merge group j into group i and recompute group i's hull. */
+				{
+					int k;
+					for( k = 0; k < contourCount; ++k ) {
+						if( groupOfContour[k] != j ) continue;
+						groupOfContour[k] = i;
+						UnionGroupBounds( &groupBoxes[i], &contourBoxes[k] );
+					}
+				}
+				merged = TRUE;
+			}
+		}
+	} while( merged );
+
+	/* Compact group indices to 0..groupCount-1 and give every live vertex the
+	* dense index of its group.  Contours which were emptied by
+	* RemoveDegenerateEdges() contribute no vertices and are omitted, so no
+	* empty group is ever swept. */
+	{
+		int *compact = (int *)tess->alloc.memalloc( tess->alloc.userData,
+													sizeof(int) * contourCount );
+		if( compact == NULL ) {
+			tess->alloc.memfree( tess->alloc.userData, groupOfContour );
+			tess->alloc.memfree( tess->alloc.userData, groupBoxes );
+			tess->alloc.memfree( tess->alloc.userData, contourBoxes );
+			return;
+		}
+
+		for( i = 0; i < contourCount; ++i ) compact[i] = -1;
+		groupCount = 0;
+		for( v = vHead->next; v != vHead; v = v->next ) {
+			int c = v->group;
+			int root;
+			if( c < 0 || c >= contourCount ) continue;
+			root = groupOfContour[c];
+			if( compact[root] < 0 ) compact[root] = groupCount++;
+			v->group = compact[root];
+		}
+		tess->groupCount = groupCount;
+		tess->alloc.memfree( tess->alloc.userData, compact );
+	}
+
+	tess->alloc.memfree( tess->alloc.userData, groupOfContour );
+	tess->alloc.memfree( tess->alloc.userData, groupBoxes );
+	tess->alloc.memfree( tess->alloc.userData, contourBoxes );
+}
+
+static void computeGroupBounds( TESStesselator *tess, TESSvertex **groupVerts, int groupVertsCount )
+/*
+* Compute the bounding box (in the sweep plane) of the given group of
+* vertices, and store it in tess->sweepBmin/sweepBmax.  When "groupVerts"
+* is NULL the whole mesh is used.
+*/
+{
+	TESSvertex *v, *vHead = &tess->mesh->vHead;
+	int i, first = TRUE;
+
+	if( groupVerts == NULL ) {
+		v = vHead->next;
+		while( v != vHead ) {
+			if( first ) {
+				tess->sweepBmin[0] = tess->sweepBmax[0] = v->s;
+				tess->sweepBmin[1] = tess->sweepBmax[1] = v->t;
+				first = FALSE;
+			} else {
+				if( v->s < tess->sweepBmin[0] ) tess->sweepBmin[0] = v->s;
+				if( v->s > tess->sweepBmax[0] ) tess->sweepBmax[0] = v->s;
+				if( v->t < tess->sweepBmin[1] ) tess->sweepBmin[1] = v->t;
+				if( v->t > tess->sweepBmax[1] ) tess->sweepBmax[1] = v->t;
+			}
+			v = v->next;
+		}
+	} else {
+		for( i = 0; i < groupVertsCount; ++i ) {
+			v = groupVerts[i];
+			if( first ) {
+				tess->sweepBmin[0] = tess->sweepBmax[0] = v->s;
+				tess->sweepBmin[1] = tess->sweepBmax[1] = v->t;
+				first = FALSE;
+			} else {
+				if( v->s < tess->sweepBmin[0] ) tess->sweepBmin[0] = v->s;
+				if( v->s > tess->sweepBmax[0] ) tess->sweepBmax[0] = v->s;
+				if( v->t < tess->sweepBmin[1] ) tess->sweepBmin[1] = v->t;
+				if( v->t > tess->sweepBmax[1] ) tess->sweepBmax[1] = v->t;
+			}
+		}
+	}
+	if( first ) {
+		/* Empty group -- fall back to the global bounds so the sentinels
+		* remain valid (this can only happen for degenerate input). */
+		tess->sweepBmin[0] = tess->bmin[0];
+		tess->sweepBmin[1] = tess->bmin[1];
+		tess->sweepBmax[0] = tess->bmax[0];
+		tess->sweepBmax[1] = tess->bmax[1];
+	}
+}
+
+static void SweepGroup( TESStesselator *tess, TESSvertex **groupVerts, int groupVertsCount )
+/*
+* Sweep the vertices of a single independent group.
 */
 {
 	TESSvertex *v, *vNext;
 
-	/* Each vertex defines an event for our sweep line.  Start by inserting
-	* all the vertices in a priority queue.  Events are processed in
-	* lexicographic order, ie.
-	*
-	*	e1 < e2  iff  e1.x < e2.x || (e1.x == e2.x && e1.y < e2.y)
-	*/
-	RemoveDegenerateEdges( tess );
-	if ( !InitPriorityQ( tess ) ) return 0; /* if error */
+	computeGroupBounds( tess, groupVerts, groupVertsCount );
+	if ( !InitPriorityQ( tess, groupVerts, groupVertsCount ) ) longjmp(tess->env,1); /* if error */
 	InitEdgeDict( tess );
 
 	while( (v = (TESSvertex *)pqExtractMin( tess->pq )) != NULL ) {
@@ -1318,6 +1535,10 @@ int tessComputeInterior( TESStesselator *tess )
 			* intersection point.  This might leave two edges with a small
 			* gap between them.  This kind of error is especially obvious
 			* when using boundary extraction (TESS_BOUNDARY_ONLY).
+			*
+			* When independent groups are swept separately, only vertices of
+			* the current group are in the queue, so they can never be merged
+			* with a vertex from another (disjoint) group.
 			*/
 			vNext = (TESSvertex *)pqExtractMin( tess->pq );
 			SpliceMergeVertices( tess, v->anEdge, vNext->anEdge );
@@ -1330,9 +1551,96 @@ int tessComputeInterior( TESStesselator *tess )
 	DebugEvent( tess );
 	DoneEdgeDict( tess );
 	DonePriorityQ( tess );
+}
 
-	if ( !RemoveDegenerateFaces( tess, tess->mesh ) ) return 0;
-	tessMeshCheckMesh( tess->mesh );
+int tessComputeInterior( TESStesselator *tess )
+/*
+* tessComputeInterior( tess ) computes the planar arrangement specified
+* by the given contours, and further subdivides this arrangement
+* into regions.  Each region is marked "inside" if it belongs
+* to the polygon, according to the rule given by tess->windingRule.
+* Each interior region is guaranteed be monotone.
+*
+* The sweep is conceptually global, but contours whose projected bounding
+* boxes are pairwise disjoint cannot interact: no edge of one set can cross
+* or touch an edge of another, and winding numbers are local to each set.
+* Such groups (computed once, after degenerate input has been removed, by
+* tessAssignGroups()) are swept as independent sub-problems.  The mesh, and
+* therefore the global vertex indices and the face/neighbour numbering
+* produced by the output routines, is unaffected.
+*
+* So that sweeping each group costs time proportional to that group's size
+* (rather than to the size of the whole input), the vertices are partitioned
+* into contiguous per-group slices once, using a counting sort.
+*/
+{
+	TESSmesh *mesh = tess->mesh;
+	TESSvertex *v, *vHead = &mesh->vHead;
+	TESSvertex **sortedVerts = NULL;
+	int *groupStart = NULL;
+	int vertexTotal = 0, i, group;
+
+	RemoveDegenerateEdges( tess );
+	tessAssignGroups( tess );
+
+	/* The grouping is only worth it when there is more than one group. */
+	if( tess->groupCount <= 1 ) {
+		for( v = vHead->next; v != vHead; v = v->next ) {
+			v->group = 0;
+		}
+		tess->groupCount = 1;
+		SweepGroup( tess, NULL, 0 );	/* NULL slice => sweep the whole mesh */
+		if ( !RemoveDegenerateFaces( tess, mesh ) ) return 0;
+		tessMeshCheckMesh( mesh );
+		return 1;
+	}
+
+	/* Count the vertices per group and allocate the partitioned array. */
+	for( v = vHead->next; v != vHead; v = v->next ) vertexTotal++;
+	groupStart = (int *)tess->alloc.memalloc( tess->alloc.userData,
+											 sizeof(int) * (tess->groupCount + 1) );
+	sortedVerts = (TESSvertex **)tess->alloc.memalloc( tess->alloc.userData,
+													   sizeof(TESSvertex *) * (vertexTotal ? vertexTotal : 1) );
+	if( groupStart == NULL || sortedVerts == NULL ) {
+		if( groupStart != NULL ) tess->alloc.memfree( tess->alloc.userData, groupStart );
+		if( sortedVerts != NULL ) tess->alloc.memfree( tess->alloc.userData, sortedVerts );
+		longjmp( tess->env, 1 );
+	}
+	for( i = 0; i <= tess->groupCount; ++i ) groupStart[i] = 0;
+	for( v = vHead->next; v != vHead; v = v->next ) {
+		if( v->group >= 0 && v->group < tess->groupCount ) groupStart[v->group + 1]++;
+	}
+	for( i = 0; i < tess->groupCount; ++i ) groupStart[i + 1] += groupStart[i];
+
+	/* Place each vertex into its group's slice (stable counting sort). */
+	{
+		int *fill = (int *)tess->alloc.memalloc( tess->alloc.userData,
+												 sizeof(int) * tess->groupCount );
+		if( fill == NULL ) {
+			tess->alloc.memfree( tess->alloc.userData, groupStart );
+			tess->alloc.memfree( tess->alloc.userData, sortedVerts );
+			longjmp( tess->env, 1 );
+		}
+		/* fill[] is a per-group cursor; start it at each group's slice. */
+		for( i = 0; i < tess->groupCount; ++i ) fill[i] = groupStart[i];
+		for( v = vHead->next; v != vHead; v = v->next ) {
+			int g = v->group;
+			if( g < 0 || g >= tess->groupCount ) continue;
+			sortedVerts[fill[g]++] = v;
+		}
+		tess->alloc.memfree( tess->alloc.userData, fill );
+	}
+
+	for( group = 0; group < tess->groupCount; ++group ) {
+		SweepGroup( tess, &sortedVerts[groupStart[group]],
+					groupStart[group + 1] - groupStart[group] );
+	}
+
+	tess->alloc.memfree( tess->alloc.userData, groupStart );
+	tess->alloc.memfree( tess->alloc.userData, sortedVerts );
+
+	if ( !RemoveDegenerateFaces( tess, mesh ) ) return 0;
+	tessMeshCheckMesh( mesh );
 
 	return 1;
 }

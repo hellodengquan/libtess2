@@ -309,4 +309,112 @@ TEST_F(Libtess2Test, AvoidsCrashInAddRightEdges) {
             0);
 }
 
+// Adds a CCW quad from (x0,y0) with the given width/height.
+void AddQuad(TESStesselator* tess, float x0, float y0, float w, float h) {
+  AddPolyline(tess, {{x0, y0}, {x0 + w, y0}, {x0 + w, y0 + h}, {x0, y0 + h}});
+}
+
+// Contours whose bounding boxes are disjoint are swept independently.  The
+// result must still be the union of each contour's tessellation, and the
+// global vertex indices must still map back to the correct input vertices.
+TEST_F(Libtess2Test, DisjointContoursTessellateIndependently) {
+  AddQuad(tess, 0, 0, 1, 1);
+  AddQuad(tess, 10, 0, 1, 1);
+  AddQuad(tess, 20, 0, 1, 1);
+  AddQuad(tess, 30, 0, 1, 1);
+  ASSERT_NE(tessTesselate(tess, TESS_WINDING_NONZERO, TESS_POLYGONS,
+                          kNumTriangleVertices, kComponentCount, nullptr),
+            0);
+
+  // Each disjoint quad contributes two triangles.
+  EXPECT_EQ(tessGetElementCount(tess), 8);
+  EXPECT_EQ(tessGetVertexCount(tess), 16);
+
+  // Every emitted vertex must still carry the index of the input vertex with
+  // the same coordinates, even though the four groups were swept separately.
+  const TESSreal* verts = tessGetVertices(tess);
+  const TESSindex* indices = tessGetVertexIndices(tess);
+  ASSERT_NE(verts, nullptr);
+  ASSERT_NE(indices, nullptr);
+  for (int i = 0; i < tessGetVertexCount(tess); ++i) {
+    const TESSindex idx = indices[i];
+    ASSERT_NE(idx, TESS_UNDEF);
+    // Reconstruct the expected input coordinate from the contour layout:
+    // quad q occupies [10q,10q+1]x[0,1], and its four corners were added in
+    // order (0,0), (1,0), (1,1), (0,1).
+    const int quad = idx / 4;
+    const int corner = idx % 4;
+    const float ex = 10.f * quad + (corner == 1 || corner == 2 ? 1.f : 0.f);
+    const float ey = (corner >= 2) ? 1.f : 0.f;
+    EXPECT_FLOAT_EQ(verts[i * kComponentCount], ex);
+    EXPECT_FLOAT_EQ(verts[i * kComponentCount + 1], ey);
+  }
+}
+
+// Overlapping (and nested) contours still form a single group, so the winding
+// rules must behave exactly as before grouping was introduced.
+TEST_F(Libtess2Test, NestedContoursStayInOneGroup) {
+  AddPolygonWithHole(tess);
+  ASSERT_NE(tessTesselate(tess, TESS_WINDING_POSITIVE, TESS_POLYGONS,
+                          kNumTriangleVertices, kComponentCount, nullptr),
+            0);
+  EXPECT_EQ(tessGetElementCount(tess), 8);
+}
+
+// Disjoint groups combined with a nested "island plus hole" pair must each be
+// tessellated correctly while keeping the hole part of the winding rules.
+TEST_F(Libtess2Test, MixedDisjointAndNestedContours) {
+  // Island with a hole at the origin.
+  AddPolyline(tess, {{0, 0}, {10, 0}, {10, 10}, {0, 10}});
+  tessSetOption(tess, TESS_REVERSE_CONTOURS, 1);
+  AddPolyline(tess, {{3, 3}, {7, 3}, {7, 7}, {3, 7}});
+  tessSetOption(tess, TESS_REVERSE_CONTOURS, 0);
+  // A separate disjoint quad far away.
+  AddQuad(tess, 100, 100, 10, 10);
+
+  ASSERT_NE(tessTesselate(tess, TESS_WINDING_NONZERO, TESS_POLYGONS,
+                          kNumTriangleVertices, kComponentCount, nullptr),
+            0);
+  // Outer ring (8 triangles) plus the disjoint quad (2 triangles).
+  EXPECT_EQ(tessGetElementCount(tess), 10);
+}
+
+// Neighbour (connected-polygon) indices must remain valid and symmetric when
+// contours are swept as several independent groups.
+TEST_F(Libtess2Test, DisjointContoursConnectedPolygonsStayConsistent) {
+  AddQuad(tess, 0, 0, 1, 1);
+  AddQuad(tess, 10, 0, 1, 1);
+  AddQuad(tess, 20, 0, 1, 1);
+  ASSERT_NE(tessTesselate(tess, TESS_WINDING_NONZERO, TESS_CONNECTED_POLYGONS,
+                          kNumTriangleVertices, kComponentCount, nullptr),
+            0);
+
+  const int elementCount = tessGetElementCount(tess);
+  EXPECT_EQ(elementCount, 6);
+  const TESSindex* elements = tessGetElements(tess);
+  ASSERT_NE(elements, nullptr);
+  const int stride = kNumTriangleVertices * 2;
+  for (int f = 0; f < elementCount; ++f) {
+    const TESSindex* poly = &elements[f * stride];
+    const TESSindex* neighbours = poly + kNumTriangleVertices;
+    for (int j = 0; j < kNumTriangleVertices; ++j) {
+      const TESSindex nf = neighbours[j];
+      // The disjoint groups are separate quads, so no triangle can be
+      // adjacent to a triangle of another group; but every non-boundary
+      // neighbour index must refer to a valid element that lists this
+      // element back.
+      if (nf == TESS_UNDEF) continue;
+      ASSERT_GE(nf, 0);
+      ASSERT_LT(nf, elementCount);
+      const TESSindex* np = &elements[nf * stride];
+      const TESSindex* nn = np + kNumTriangleVertices;
+      bool symmetric = false;
+      for (int k = 0; k < kNumTriangleVertices; ++k) {
+        if (nn[k] == f) symmetric = true;
+      }
+      EXPECT_TRUE(symmetric);
+    }
+  }
+}
+
 }  // namespace

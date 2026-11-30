@@ -134,6 +134,7 @@ static void MakeVertex( TESSvertex *newVertex,
 	vNext->prev = vNew;
 
 	vNew->anEdge = eOrig;
+	vNew->group = TESS_UNDEF;
 	/* leave coords, s, t undefined */
 
 	/* fix other edges on this vertex loop */

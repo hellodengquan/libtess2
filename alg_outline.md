@@ -37,6 +37,14 @@ Phases of the algorithm
 4. Triangulate the x-monotone regions.
 5. Group the triangles into strips and fans.
 
+Note on independent contour groups: the sweep is performed on the whole
+input, but if the contours can be partitioned into sets whose projected
+bounding boxes are pairwise disjoint, each set is swept as a separate
+sub-problem.  Such sets cannot interact (no edge of one can cross or
+touch an edge of another, and winding numbers are local to each set), so
+the result is identical to a single global sweep.  This is described in
+more detail next to tessAssignGroups() in sweep.c.
+
 
 Finding the normal vector
 -------------------------

@@ -635,6 +635,9 @@ TESStesselator* tessNewTess( TESSalloc* alloc )
 	tess->bmax[0] = 0;
 	tess->bmax[1] = 0;
 
+	tess->contourCount = 0;
+	tess->groupCount = 1;
+
 	tess->reverseContours = 0;
     
 	tess->windingRule = TESS_WINDING_ODD;
@@ -929,10 +932,14 @@ void tessAddContour( TESStesselator *tess, int size, const void* vertices,
 {
 	const unsigned char *src = (const unsigned char*)vertices;
 	TESShalfEdge *e;
-	int i;
+	int i, contourIndex;
 
 	if ( tess->mesh == NULL )
-	  	tess->mesh = tessMeshNewMesh( &tess->alloc );
+	{
+		tess->mesh = tessMeshNewMesh( &tess->alloc );
+		/* A fresh mesh starts a fresh batch of contours. */
+		tess->contourCount = 0;
+	}
  	if ( tess->mesh == NULL ) {
 		tess->status = TESS_STATUS_OUT_OF_MEMORY;
 		return;
@@ -942,6 +949,12 @@ void tessAddContour( TESStesselator *tess, int size, const void* vertices,
 		size = 2;
 	if ( size > 3 )
 		size = 3;
+
+	/* Remember which contour each vertex belongs to, so that independent
+	* contours can be grouped before the sweep (see tessAssignGroups in
+	* sweep.c).  The contour index is stored in the group field for now and
+	* is replaced by the group index after grouping. */
+	contourIndex = tess->contourCount++;
 
 	e = NULL;
 	for( i = 0; i < numVertices; ++i )
@@ -985,6 +998,7 @@ void tessAddContour( TESStesselator *tess, int size, const void* vertices,
 			e->Org->coords[2] = 0;
 		/* Store the insertion number so that the vertex can be later recognized. */
 		e->Org->idx = tess->vertexIndexCounter++;
+		e->Org->group = contourIndex;
 
 		/* The winding of an edge says how the winding number changes as we
 		* cross from the edge''s right face to its left face.  We add the

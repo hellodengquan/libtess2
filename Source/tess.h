@@ -59,6 +59,10 @@ struct TESStesselator {
 	TESSreal bmin[2];
 	TESSreal bmax[2];
 
+	/*** sweep-plane bounds of the group currently being swept ***/
+	TESSreal sweepBmin[2];
+	TESSreal sweepBmax[2];
+
 	int processCDT;	/* option to run Constrained Delayney pass. */
 	int reverseContours; /* tessAddContour() will treat CCW contours as CW and vice versa */
     
@@ -72,6 +76,10 @@ struct TESStesselator {
 	struct BucketAlloc* regionPool;
 
 	TESSindex vertexIndexCounter;
+
+	int contourCount;	/* number of contours added; used to group
+						* independent contours for the sweep */
+	int groupCount;		/* number of independent contour groups */
 
 	TESSreal *vertices;
 	TESSindex *vertexIndices;
